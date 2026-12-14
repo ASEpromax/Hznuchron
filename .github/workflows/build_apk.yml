@@ -46,7 +46,20 @@ jobs:
         run: flutter test test/hznu_auth_test.dart test/calendar_config_parser_test.dart test/login_criteria_test.dart
 
       - name: 构建 Release APK (arm64)
-        run: flutter build apk --release --target-platform android-arm64
+        run: |
+          set -o pipefail
+          if ! flutter build apk --release --target-platform android-arm64 2>&1 | tee build.log; then
+            echo "### Build Failure Tail" >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            tail -n 60 build.log >> $GITHUB_STEP_SUMMARY
+            echo '```' >> $GITHUB_STEP_SUMMARY
+            ERR_SUMMARY=$(grep -E "Error:|FAILURE:|Exception|What went wrong|Could not|error:" build.log | tail -n 10 | tr '\n' ' ')
+            if [ -z "$ERR_SUMMARY" ]; then
+              ERR_SUMMARY=$(tail -n 15 build.log | tr '\n' ' ')
+            fi
+            echo "::error title=APK Build Failed::${ERR_SUMMARY}"
+            exit 1
+          fi
 
       - name: 上传 APK 安装包到构建产物
         uses: actions/upload-artifact@v4
