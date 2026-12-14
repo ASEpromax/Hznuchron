@@ -40,6 +40,11 @@ void main() {
 
   setUp(() {
     FlutterSecureStorage.setMockInitialValues({});
+    HznuAuth.reAuthPromptOverride = null;
+  });
+
+  tearDown(() {
+    HznuAuth.reAuthPromptOverride = null;
   });
 
   group('HznuAuth HTML & Crypto parsing', () {
@@ -205,6 +210,289 @@ void main() {
           'message',
           contains('密码加密盐值'),
         )),
+      );
+    });
+
+    test('isReAuthLoginUri 与 isExternalTicketRedirect 严格区分二次验证页与真实教务 ticket',
+        () {
+      final reAuthUri = Uri.parse(
+        'https://authserver.hznu.edu.cn/authserver/reAuthCheck/reAuthLoginView.do'
+        '?service=http%3A%2F%2Fjwxt.hznu.edu.cn%2Fsso%2Fjznewsixlogin',
+      );
+      final ticketUri = Uri.parse(
+        'http://jwxt.hznu.edu.cn/sso/jznewsixlogin?ticket=ST-12345',
+      );
+      expect(HznuAuth.isReAuthLoginUri(reAuthUri), isTrue);
+      expect(HznuAuth.isExternalTicketRedirect(reAuthUri), isFalse);
+      expect(HznuAuth.isReAuthLoginUri(ticketUri), isFalse);
+      expect(HznuAuth.isExternalTicketRedirect(ticketUri), isTrue);
+    });
+
+    test('parseReAuthPage 正确解析 reAuthParams 与短信/邮箱可选验证方式', () {
+      const reAuthHtml = '''
+        <script>
+          var reAuthParams = {
+            service: "http://jwxt.hznu.edu.cn/sso/jznewsixlogin",
+            reAuthType: "3",
+            isMultifactor: "true",
+            isSleepAccount: "0",
+            ipAnomaly: 0,
+            reAuthUserId: "2024211401017",
+            pwdEncryptSalt: "RJdlBIsoL6W2kosa"
+          };
+        </script>
+        <div class="reauth-tab-item" data-type="3" data-name="手机动态码"></div>
+        <div class="reauth-tab-more-item" id="11" data-name="邮箱验证码"></div>
+      ''';
+      final pageUri = Uri.parse(
+        'https://authserver.hznu.edu.cn/authserver/reAuthCheck/reAuthLoginView.do',
+      );
+      final info = HznuAuth.parseReAuthPage(
+        reAuthHtml,
+        pageUri,
+        fallbackUsername: '2024211401017',
+        fallbackService: 'http://jwxt.hznu.edu.cn/sso/jznewsixlogin',
+      );
+      expect(info.service, 'http://jwxt.hznu.edu.cn/sso/jznewsixlogin');
+      expect(info.reAuthType, '3');
+      expect(info.isMultifactor, 'true');
+      expect(info.isSleepAccount, '0');
+      expect(info.ipAnomaly, 0);
+      expect(info.reAuthUserId, '2024211401017');
+      expect(info.pwdEncryptSalt, 'RJdlBIsoL6W2kosa');
+      expect(
+        info.availableInteractiveMethods.map((m) => m.type).toList(),
+        ['3', '11'],
+      );
+      expect(HznuAuth.authCodeTypeNameFor('3'), 'reAuthDynamicCodeType');
+      expect(HznuAuth.authCodeTypeNameFor('11'), 'reAuthEmailDynamicCodeType');
+    });
+
+    test('触发短信二次安全验证时完成发送/提交/信任设备/换票并持久化可信 Cookie', () async {
+      const username = '2024211408888';
+      await HznuAuth.clearCachedSsoCookie(username);
+      await HznuAuth.clearTrustCookies(username);
+
+      final reAuthUri = Uri.parse(
+        'https://authserver.hznu.edu.cn/authserver/reAuthCheck/reAuthLoginView.do'
+        '?service=http%3A%2F%2Fjwxt.hznu.edu.cn%2Fsso%2Fjznewsixlogin',
+      );
+      const reAuthSmsHtml = '''
+        <script>
+          var reAuthParams = {
+            service: "http://jwxt.hznu.edu.cn/sso/jznewsixlogin",
+            reAuthType: "3",
+            isMultifactor: "true",
+            isSleepAccount: "0",
+            ipAnomaly: 0,
+            reAuthUserId: "2024211408888"
+          };
+        </script>
+      ''';
+
+      final client = _ScriptedHttpClient()
+        ..expectGet(
+          HznuAuth.casServiceLoginUri,
+          _ScriptedResponse(
+            statusCode: HttpStatus.ok,
+            cookies: [Cookie('route', 'node-a'), Cookie('JSESSIONID', 's-1')],
+            body: _samplePcHtml,
+          ),
+        )
+        ..expectGetMatching(
+          (uri) => uri.path == '/authserver/checkNeedCaptcha.htl',
+          _ScriptedResponse(
+            statusCode: HttpStatus.ok,
+            body: '{"isNeed":false}',
+          ),
+        )
+        ..expectPost(
+          HznuAuth.casServiceLoginUri,
+          _ScriptedResponse(
+            statusCode: HttpStatus.found,
+            headers: {HttpHeaders.locationHeader: reAuthUri.toString()},
+            cookies: [Cookie('CASTGC', 'TGT-reauth-1')],
+          ),
+        )
+        ..expectGet(
+          reAuthUri,
+          _ScriptedResponse(
+            statusCode: HttpStatus.ok,
+            body: reAuthSmsHtml,
+          ),
+        )
+        ..expectPost(
+          Uri.parse(
+            'https://authserver.hznu.edu.cn/authserver/dynamicCode/getDynamicCodeByReauth.do',
+          ),
+          _ScriptedResponse(
+            statusCode: HttpStatus.ok,
+            body:
+                '{"res":"success","returnMessage":"短信已发送至","mobile":"138****1234","codeTime":60}',
+          ),
+        )
+        ..expectPost(
+          Uri.parse(
+            'https://authserver.hznu.edu.cn/authserver/reAuthCheck/reAuthSubmit.do',
+          ),
+          _ScriptedResponse(
+            statusCode: HttpStatus.ok,
+            cookies: [Cookie('TRUST_DEVICE_TOKEN', 'trusted-xyz')],
+            body: '{"code":"reAuth_success"}',
+          ),
+        )
+        ..expectGet(
+          HznuAuth.casServiceLoginUri,
+          _ScriptedResponse(
+            statusCode: HttpStatus.found,
+            headers: {
+              HttpHeaders.locationHeader:
+                  'http://jwxt.hznu.edu.cn/sso/jznewsixlogin?ticket=ST-AFTER-REAUTH',
+            },
+          ),
+        );
+
+      HznuAuth.reAuthPromptOverride = ({
+        required initialType,
+        required methods,
+        required onSendCode,
+        required onSubmit,
+        required onSwitchMethod,
+        required showTrustOption,
+        description,
+      }) async {
+        expect(initialType, '3');
+        expect(showTrustOption, isTrue);
+        final sendRes = await onSendCode(initialType);
+        expect(sendRes.ok, isTrue);
+        expect(sendRes.message, '短信已发送至138****1234');
+        expect(sendRes.cooldownSeconds, 60);
+        final submitErr = await onSubmit(initialType, '654321', true);
+        expect(submitErr, isNull);
+        return true;
+      };
+
+      final cookie = await HznuAuth.getSsoCookie(client, username, 'secret123');
+      expect(cookie, isNotNull);
+      expect(cookie!.value, 'TGT-reauth-1');
+      expect(
+        HznuAuth.takeInitialTicketUrl(cookie).toString(),
+        'http://jwxt.hznu.edu.cn/sso/jznewsixlogin?ticket=ST-AFTER-REAUTH',
+      );
+
+      final submitReq = client.requests
+          .firstWhere((r) => r.uri.path.endsWith('/reAuthSubmit.do'));
+      final submitBody = utf8.decode(submitReq.body);
+      expect(submitBody, contains('reAuthType=3'));
+      expect(submitBody, contains('dynamicCode=654321'));
+      expect(submitBody, contains('skipTmpReAuth=true'));
+
+      // 下一次使用全新 HttpClient 登录时，应自动携带已持久化的可信设备 Cookie
+      final client2 = _ScriptedHttpClient()
+        ..expectGet(
+          HznuAuth.casServiceLoginUri,
+          _ScriptedResponse(
+            statusCode: HttpStatus.ok,
+            cookies: [Cookie('route', 'node-b'), Cookie('JSESSIONID', 's-2')],
+            body: _samplePcHtml,
+          ),
+        )
+        ..expectGetMatching(
+          (uri) => uri.path == '/authserver/checkNeedCaptcha.htl',
+          _ScriptedResponse(statusCode: HttpStatus.ok, body: '{"isNeed":false}'),
+        )
+        ..expectPost(
+          HznuAuth.casServiceLoginUri,
+          _ScriptedResponse(
+            statusCode: HttpStatus.found,
+            headers: {
+              HttpHeaders.locationHeader:
+                  'http://jwxt.hznu.edu.cn/sso/jznewsixlogin?ticket=ST-TRUSTED',
+            },
+            cookies: [Cookie('CASTGC', 'TGT-reauth-2')],
+          ),
+        );
+      final cookie2 =
+          await HznuAuth.getSsoCookie(client2, username, 'secret123');
+      expect(cookie2?.value, 'TGT-reauth-2');
+      final firstReqCookies = {
+        for (final c in client2.requests.first.cookies) c.name: c.value
+      };
+      expect(firstReqCookies['TRUST_DEVICE_TOKEN'], 'trusted-xyz');
+    });
+
+    test('reAuthLoginView.do 为密码二次确认（reAuthType=2）时无感自动完成', () async {
+      const username = '2024211407777';
+      await HznuAuth.clearCachedSsoCookie(username);
+      await HznuAuth.clearTrustCookies(username);
+
+      final reAuthUri = Uri.parse(
+        'https://authserver.hznu.edu.cn/authserver/reAuthCheck/reAuthLoginView.do'
+        '?service=http%3A%2F%2Fjwxt.hznu.edu.cn%2Fsso%2Fjznewsixlogin',
+      );
+      const reAuthPwdHtml = '''
+        <script>
+          var reAuthParams = {
+            service: "http://jwxt.hznu.edu.cn/sso/jznewsixlogin",
+            reAuthType: "2",
+            isMultifactor: "true",
+            isSleepAccount: "0",
+            ipAnomaly: 1,
+            pwdEncryptSalt: "RJdlBIsoL6W2kosa"
+          };
+        </script>
+      ''';
+
+      final client = _ScriptedHttpClient()
+        ..expectGet(
+          HznuAuth.casServiceLoginUri,
+          _ScriptedResponse(
+            statusCode: HttpStatus.ok,
+            cookies: [Cookie('route', 'node-a'), Cookie('JSESSIONID', 's-3')],
+            body: _samplePcHtml,
+          ),
+        )
+        ..expectGetMatching(
+          (uri) => uri.path == '/authserver/checkNeedCaptcha.htl',
+          _ScriptedResponse(statusCode: HttpStatus.ok, body: '{"isNeed":false}'),
+        )
+        ..expectPost(
+          HznuAuth.casServiceLoginUri,
+          _ScriptedResponse(
+            statusCode: HttpStatus.found,
+            headers: {HttpHeaders.locationHeader: reAuthUri.toString()},
+            cookies: [Cookie('CASTGC', 'TGT-pwd-reauth')],
+          ),
+        )
+        ..expectGet(
+          reAuthUri,
+          _ScriptedResponse(statusCode: HttpStatus.ok, body: reAuthPwdHtml),
+        )
+        ..expectPost(
+          Uri.parse(
+            'https://authserver.hznu.edu.cn/authserver/reAuthCheck/reAuthSubmit.do',
+          ),
+          _ScriptedResponse(
+            statusCode: HttpStatus.ok,
+            body: '{"code":"reAuth_success"}',
+          ),
+        )
+        ..expectGet(
+          HznuAuth.casServiceLoginUri,
+          _ScriptedResponse(
+            statusCode: HttpStatus.found,
+            headers: {
+              HttpHeaders.locationHeader:
+                  'http://jwxt.hznu.edu.cn/sso/jznewsixlogin?ticket=ST-PWD-OK',
+            },
+          ),
+        );
+
+      final cookie = await HznuAuth.getSsoCookie(client, username, 'secret123');
+      expect(cookie?.value, 'TGT-pwd-reauth');
+      expect(
+        HznuAuth.takeInitialTicketUrl(cookie!).toString(),
+        'http://jwxt.hznu.edu.cn/sso/jznewsixlogin?ticket=ST-PWD-OK',
       );
     });
   });

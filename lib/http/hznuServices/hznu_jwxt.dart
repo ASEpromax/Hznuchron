@@ -198,7 +198,8 @@ class HznuJwxt {
   static bool looksLikeUnauthenticatedJwxtPage(Uri uri, String body) {
     final pathLower = uri.path.toLowerCase();
     if (pathLower.contains('login_slogin') ||
-        pathLower.contains('/authserver/login')) {
+        pathLower.contains('/authserver/login') ||
+        HznuAuth.isReAuthLoginUri(uri)) {
       return true;
     }
     final normalized = body.toLowerCase();
@@ -241,14 +242,18 @@ class HznuJwxt {
     return parsed;
   }
 
-  Future<bool> login(HttpClient httpClient, Cookie? ssoCookie) async {
+  Future<bool> login(
+    HttpClient httpClient,
+    Cookie? ssoCookie, {
+    String? username,
+  }) async {
     if (ssoCookie == null) {
       throw AuthenticationExpiredException("杭师大教务：统一身份认证凭据为空");
     }
     final pending = _loginFuture;
     if (pending != null) return await pending;
 
-    final loginTask = _doLogin(httpClient, ssoCookie);
+    final loginTask = _doLogin(httpClient, ssoCookie, username: username);
     _loginFuture = loginTask;
     try {
       return await loginTask;
@@ -272,6 +277,11 @@ class HznuJwxt {
       if (_isAtrustGateway(currentUri)) {
         _blockedByAtrust = true;
         throw AtrustGatewayException(atrustGatewayUserMessage);
+      }
+      if (HznuAuth.isReAuthLoginUri(currentUri)) {
+        throw AuthenticationExpiredException(
+          '杭师大教务单点登录需要二次安全验证，请前往「设置」重新登录完成验证',
+        );
       }
 
       final req = await httpClient.getUrl(currentUri).timeout(
@@ -360,7 +370,11 @@ class HznuJwxt {
     return (finalUri: currentUri, statusCode: lastStatus, body: lastBody);
   }
 
-  Future<bool> _doLogin(HttpClient httpClient, Cookie ssoCookie) async {
+  Future<bool> _doLogin(
+    HttpClient httpClient,
+    Cookie ssoCookie, {
+    String? username,
+  }) async {
     _cookies.clear();
     _authenticated = false;
     _blockedByAtrust = false;
@@ -375,6 +389,7 @@ class HznuJwxt {
           ssoCookie,
           Uri.parse('$jwxtBaseUrl$_defaultSsoPath'),
           context: '杭师大教务 SSO 换票',
+          username: username,
         );
       } else if (ssoCookie.name == 'hznu_ticket' &&
           ssoCookie.value.startsWith('http')) {
@@ -413,6 +428,7 @@ class HznuJwxt {
           ssoCookie,
           discoveredService,
           context: '杭师大教务自动发现 SSO 换票',
+          username: username,
         );
         result = await _followChain(
           httpClient,

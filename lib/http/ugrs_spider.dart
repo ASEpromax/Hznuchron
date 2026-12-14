@@ -184,13 +184,18 @@ class UgrsSpider implements Spider {
     }
 
     final serviceErrors = await Future.wait<String?>([
-      captureLogin(_zdbk.login(candidateClient, candidateSsoCookie), "杭师大教务网"),
+      captureLogin(
+        _zdbk.login(candidateClient, candidateSsoCookie, username: _username),
+        "杭师大教务网",
+      ),
     ]);
     loginErrorMessages.addAll(serviceErrors);
 
     final ssoRejected = serviceErrors.whereType<String>().any((error) {
       final normalized = error.toLowerCase();
-      if (normalized.contains('atrust') || normalized.contains('校外网络')) {
+      if (normalized.contains('atrust') ||
+          normalized.contains('校外网络') ||
+          normalized.contains('二次安全验证')) {
         return false;
       }
       return normalized.contains('未获得 cas ticket') ||
@@ -305,8 +310,9 @@ class UgrsSpider implements Spider {
         final isAtrustError = error is AtrustGatewayException ||
             errStr.contains('atrust') ||
             errStr.contains('校外网络');
-        final alreadyRelogged =
-            errStr.contains("执行过重新登录：是") || errStr.contains("手动重新登录");
+        final alreadyRelogged = errStr.contains("执行过重新登录：是") ||
+            errStr.contains("手动重新登录") ||
+            errStr.contains("已取消二次安全验证");
         final authenticationError = !isAtrustError &&
             !alreadyRelogged &&
             (error is AuthenticationExpiredException ||

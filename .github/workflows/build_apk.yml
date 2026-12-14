@@ -72,16 +72,14 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.4.7
-          name: Hznuchron v1.4.7 (师大时间-修复内网/aTrust教务HTTP入口与jznewsixlogin单点登录)
+          tag_name: v1.4.8
+          name: Hznuchron v1.4.8 (师大时间-支持杭师大统一认证二次安全验证与可信设备记忆)
           files: build/app/outputs/flutter-apk/*.apk
           body: |
-            ### 杭州师范大学专属《师大时间》（Hznuchron）v1.4.7 发布版
-            - 修复连上校园网或 aTrust 后教务网因硬编码 `https://`（443 端口）导致 5 秒超时的问题，切回实测内网 `http://jwxt.hznu.edu.cn`（80 端口）
-            - 对齐杭师大正方 V9.0 真实统一身份认证回调路径 `/sso/jznewsixlogin`，并支持按 RFC 6265 Path 隔离 `/sso` 与 `/jwglxt` Cookie、前端跳转跟随与未登录假阳性 `JSESSIONID` 拦截
-            - 修复校外网络触发 `307 -> atrust.hznu.edu.cn` 被误报为「登录态已失效」的问题，改为清晰提示连接校园网或开启 aTrust 并自动短路重复请求，切回内网后下拉立即重试
-            - 补全正方 V9.0 课表/成绩/考试接口 `gnmkdm` 参数与路径回退，建连超时放宽至 8 秒适配 VPN 延迟
-            - 新增登录前非阻断教务网络环境检测与一键「打开 aTrust」按钮（支持 Android 原生唤起 `com.sangfor.atrust` 及浏览器兜底，切回应用自动复检），并在刷新遇到 aTrust 拦截弹窗中也提供一键跳转
-            - 升级登录页为 `StatefulWidget` 防止弹窗重建清空输入，对齐官网密码首尾去空白逻辑、显式指定密码键盘，并支持双节点临时验证码自动弹窗重提
+            ### 杭州师范大学专属《师大时间》（Hznuchron）v1.4.8 发布版
+            - 完整支持杭师大金智统一身份认证二次安全验证（`reAuthCheck/reAuthLoginView.do`），修复触发二次验证后未换取教务票据导致正方 V9.0 返回 HTTP 901 的问题
+            - 内置原生二次验证弹窗：支持手机短信动态码、邮箱验证码、企业微信/钉钉动态码与 OTP 令牌，支持验证方式切换、倒计时与「信任此设备（`skipTmpReAuth`）」
+            - 自动持久化认证中心下发的可信设备 Cookie，后续登录与后台刷新免重复验证；对于仅需密码二次确认或设备信任确认的场景支持无感自动完成
+            - 延续 v1.4.7 的教务内网 HTTP 80 / `/sso/jznewsixlogin` 单点登录、登录前网络环境探测与一键唤起 aTrust 客户端能力
 
             点击下方 Assets 展开列表中的 `.apk` 即可直接下载安装。

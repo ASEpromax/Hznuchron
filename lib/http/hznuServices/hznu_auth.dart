@@ -6,9 +6,53 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:encrypt/encrypt.dart' as enc;
 import 'package:celechron/services/diagnostic_log_service.dart';
 import 'package:celechron/design/captcha_input.dart';
+import 'package:celechron/design/reauth_input.dart';
 import 'package:celechron/utils/global.dart';
 import '../zjuServices/exceptions.dart';
 import '../zjuServices/response_utils.dart';
+
+/// 解析自杭师大 `reAuthCheck/reAuthLoginView.do` 页面的二次安全验证元数据。
+class HznuReAuthPageInfo {
+  final String service;
+  final String reAuthType;
+  final String isMultifactor;
+  final String isSleepAccount;
+  final int ipAnomaly;
+  final String reAuthUserId;
+  final String? pwdEncryptSalt;
+  final bool noneAuthType;
+  final String? noneAuthTypeDec;
+  final bool hasNoticeTrustBtn;
+  final List<ReAuthMethodOption> availableInteractiveMethods;
+
+  const HznuReAuthPageInfo({
+    required this.service,
+    required this.reAuthType,
+    required this.isMultifactor,
+    required this.isSleepAccount,
+    required this.ipAnomaly,
+    required this.reAuthUserId,
+    this.pwdEncryptSalt,
+    required this.noneAuthType,
+    this.noneAuthTypeDec,
+    required this.hasNoticeTrustBtn,
+    required this.availableInteractiveMethods,
+  });
+}
+
+typedef HznuReAuthPromptHandler = Future<bool> Function({
+  required String initialType,
+  required List<ReAuthMethodOption> methods,
+  required Future<ReAuthSendResult> Function(String reAuthType) onSendCode,
+  required Future<String?> Function(
+    String reAuthType,
+    String code,
+    bool trustDevice,
+  ) onSubmit,
+  required Future<String?> Function(String targetType) onSwitchMethod,
+  required bool showTrustOption,
+  String? description,
+});
 
 class _ActiveHznuSsoCookie {
   final Cookie cookie;
@@ -41,6 +85,45 @@ class HznuAuth {
   static final Map<_HznuLoginKey, Future<Cookie?>> _pendingLogins = {};
   static final Map<_HznuLoginKey, _ActiveHznuSsoCookie> _activeCookies = {};
   static final Map<String, Uri> _initialTicketUris = {};
+  static final Map<String, Map<String, String>> _trustCookiesByUser = {};
+
+  /// 仅供单元测试注入二次验证弹窗回调（避免单测依赖 Flutter Navigator UI）
+  @visibleForTesting
+  static HznuReAuthPromptHandler? reAuthPromptOverride;
+
+  static const Set<String> _ephemeralAuthCookieNames = {
+    'jsessionid',
+    'route',
+    'castgc',
+    'hznu_ticket',
+    'org.springframework.web.servlet.i18n.cookielocaleresolver.locale',
+  };
+
+  static const Map<String, ({String label, String? authCodeTypeName})>
+      _interactiveReAuthMeta = {
+    '3': (label: '手机动态码', authCodeTypeName: 'reAuthDynamicCodeType'),
+    '11': (label: '邮箱验证码', authCodeTypeName: 'reAuthEmailDynamicCodeType'),
+    '10': (label: 'OTP 动态令牌', authCodeTypeName: null),
+    '4': (label: '企业微信动态码', authCodeTypeName: 'reAuthWChatDynamicCodeType'),
+    '5': (label: '今日校园动态码', authCodeTypeName: 'reAuthCpdailyDynamicCodeType'),
+    '12': (label: '钉钉验证码', authCodeTypeName: 'reAuthDingTalkDynamicCodeType'),
+    '13': (label: 'WeLink 验证码', authCodeTypeName: 'reAuthWeLinkDynamicCodeType'),
+    '15': (
+      label: '公众号验证码',
+      authCodeTypeName: 'reAuthWeChatServiceDynamicCodeType',
+    ),
+  };
+
+  static const List<String> _preferredInteractiveOrder = [
+    '3',
+    '11',
+    '10',
+    '12',
+    '4',
+    '5',
+    '15',
+    '13',
+  ];
 
   /// 杭师大教务管理系统基地址（校内网与 aTrust 实测仅开放 HTTP 80 端口，443 端口超时）
   static const String jwxtBaseUrl = 'http://jwxt.hznu.edu.cn';
@@ -234,6 +317,227 @@ class HznuAuth {
     return null;
   }
 
+  /// 判断目标 URI 是否是杭师大统一认证的二次安全验证页面（reAuthLoginView.do）
+  @visibleForTesting
+  static bool isReAuthLoginUri(Uri uri) {
+    final pathLower = uri.path.toLowerCase();
+    return pathLower.contains('/reauthcheck/reauthloginview') ||
+        pathLower.contains('reauthloginview.do');
+  }
+
+  /// 判断重定向目标是否是外部业务站点带 CAS ticket 的真实回调（绝不把 authserver 内部跳转误判为 ticket）
+  @visibleForTesting
+  static bool isExternalTicketRedirect(Uri uri) {
+    if (uri.host.isEmpty) return false;
+    if (uri.host.toLowerCase() == 'authserver.hznu.edu.cn') return false;
+    if (isReAuthLoginUri(uri)) return false;
+    return uri.queryParameters['ticket']?.isNotEmpty == true ||
+        uri.query.contains('ticket=');
+  }
+
+  /// 根据 `reAuth.js` 映射表获取动态码发送接口所需的 `authCodeTypeName`
+  @visibleForTesting
+  static String? authCodeTypeNameFor(String reAuthType) =>
+      _interactiveReAuthMeta[reAuthType]?.authCodeTypeName;
+
+  static String? _extractJsParam(String html, String key) {
+    final escaped = RegExp.escape(key);
+    final patterns = <RegExp>[
+      RegExp(
+        '(?:\\b$escaped|["\']$escaped["\'])\\s*:\\s*(?:"([^"]*)"|\'([^\']*)\'|(\\d+|true|false))',
+      ),
+      RegExp(
+        'reAuthParams\\.$escaped\\s*=\\s*(?:"([^"]*)"|\'([^\']*)\'|(\\d+|true|false))',
+      ),
+    ];
+    for (final pattern in patterns) {
+      final match = pattern.firstMatch(html);
+      if (match != null) {
+        return (match.group(1) ?? match.group(2) ?? match.group(3) ?? '')
+            .trim();
+      }
+    }
+    return extractHiddenInputValue(html, key, preferPasswordForm: false);
+  }
+
+  static ReAuthMethodOption? _methodOptionFor(String type, {String? label}) {
+    final meta = _interactiveReAuthMeta[type];
+    if (meta == null) return null;
+    final cleanLabel =
+        (label != null && label.trim().isNotEmpty) ? label.trim() : meta.label;
+    return ReAuthMethodOption(
+      type: type,
+      label: cleanLabel,
+      requiresSendButton: meta.authCodeTypeName != null,
+    );
+  }
+
+  /// 解析杭师大 `reAuthCheck/reAuthLoginView.do` 页面中的 `reAuthParams` 与可用验证方式
+  @visibleForTesting
+  static HznuReAuthPageInfo parseReAuthPage(
+    String html,
+    Uri pageUri, {
+    required String fallbackUsername,
+    required String fallbackService,
+    String? fallbackSalt,
+  }) {
+    final rawService = _extractJsParam(html, 'service');
+    final service = (rawService != null && rawService.isNotEmpty)
+        ? rawService
+        : (pageUri.queryParameters['service']?.trim().isNotEmpty == true
+            ? pageUri.queryParameters['service']!.trim()
+            : fallbackService);
+
+    final reAuthType = _extractJsParam(html, 'reAuthType') ?? '';
+    final isMultifactorRaw = _extractJsParam(html, 'isMultifactor') ?? 'true';
+    final isMultifactor =
+        isMultifactorRaw.isEmpty ? 'true' : isMultifactorRaw.toLowerCase();
+    final isSleepAccount = _extractJsParam(html, 'isSleepAccount') ?? '0';
+    final ipAnomaly = int.tryParse(_extractJsParam(html, 'ipAnomaly') ?? '') ?? 0;
+    final rawUserId = _extractJsParam(html, 'reAuthUserId');
+    final reAuthUserId =
+        (rawUserId != null && rawUserId.isNotEmpty) ? rawUserId : fallbackUsername;
+    final salt = _extractJsParam(html, 'pwdEncryptSalt') ??
+        extractPwdEncryptSalt(html) ??
+        fallbackSalt;
+    final noneAuthType = (_extractJsParam(html, 'noneAuthType') ?? '') == '1';
+    final noneAuthTypeDec = _extractJsParam(html, 'noneAuthTypeDec');
+    final hasNoticeTrustBtn = RegExp(
+      r'''\bid\s*=\s*["']noticeTrustBtn["']''',
+      caseSensitive: false,
+    ).hasMatch(html);
+
+    final discovered = <String, ReAuthMethodOption>{};
+
+    void tryAddType(String? type, [String? label]) {
+      if (type == null || type.isEmpty) return;
+      final opt = _methodOptionFor(type, label: label);
+      if (opt != null && !discovered.containsKey(type)) {
+        discovered[type] = opt;
+      }
+    }
+
+    // 1. 当前激活的 reAuthType 若属于动态码/OTP，先收录
+    tryAddType(reAuthType);
+
+    // 2. 扫描 PC 端平铺 Tab / 更多下拉 / 经典下拉菜单中的可选验证方式
+    final tagPattern = RegExp(
+      r'''<[^>]+(?:reauth-tab-item|reauth-tab-more-item|changeReAuthTypes|changeReAuthType|handlePcTabClick|handleMoreItemClick)[^>]*>''',
+      caseSensitive: false,
+    );
+    final dataTypePat = RegExp(r'''data-type\s*=\s*["']([^"']+)["']''');
+    final idPat = RegExp(r'''\bid\s*=\s*["']([^"']+)["']''');
+    final dataNamePat = RegExp(r'''data-name\s*=\s*["']([^"']+)["']''');
+    for (final match in tagPattern.allMatches(html)) {
+      final tag = match.group(0)!;
+      final type = dataTypePat.firstMatch(tag)?.group(1)?.trim() ??
+          idPat.firstMatch(tag)?.group(1)?.trim();
+      final name = dataNamePat.firstMatch(tag)?.group(1)?.trim();
+      tryAddType(type, name);
+    }
+
+    // 按常用优先级排序（短信动态码 > 邮箱 > OTP > 钉钉/企业微信等）
+    final ordered = <ReAuthMethodOption>[];
+    if (discovered.containsKey(reAuthType)) {
+      ordered.add(discovered[reAuthType]!);
+    }
+    for (final pref in _preferredInteractiveOrder) {
+      if (pref != reAuthType && discovered.containsKey(pref)) {
+        ordered.add(discovered[pref]!);
+      }
+    }
+
+    return HznuReAuthPageInfo(
+      service: service,
+      reAuthType: reAuthType,
+      isMultifactor: isMultifactor,
+      isSleepAccount: isSleepAccount,
+      ipAnomaly: ipAnomaly,
+      reAuthUserId: reAuthUserId,
+      pwdEncryptSalt: salt,
+      noneAuthType: noneAuthType,
+      noneAuthTypeDec: noneAuthTypeDec,
+      hasNoticeTrustBtn: hasNoticeTrustBtn,
+      availableInteractiveMethods: ordered,
+    );
+  }
+
+  static Future<Map<String, Cookie>> _loadTrustCookies(String username) async {
+    final normalized = username.trim();
+    if (normalized.isEmpty) return <String, Cookie>{};
+    final result = <String, Cookie>{};
+    final inMemory = _trustCookiesByUser[normalized];
+    if (inMemory != null) {
+      inMemory.forEach((k, v) {
+        if (v.isNotEmpty) result[k] = Cookie(k, v);
+      });
+      return result;
+    }
+    try {
+      final raw =
+          await _secureStorage.read(key: 'hznu_trust_cookies_$normalized');
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          final loaded = <String, String>{};
+          decoded.forEach((k, v) {
+            final key = k.toString();
+            final val = v.toString();
+            if (key.isNotEmpty && val.isNotEmpty) {
+              loaded[key] = val;
+              result[key] = Cookie(key, val);
+            }
+          });
+          _trustCookiesByUser[normalized] = loaded;
+        }
+      }
+    } on Object {
+      // 安全存储读取失败不影响正常登录流程
+    }
+    return result;
+  }
+
+  static Future<void> _saveTrustCookies(
+    String username,
+    Map<String, Cookie> sessionCookies,
+  ) async {
+    final normalized = username.trim();
+    if (normalized.isEmpty) return;
+    final trustMap = Map<String, String>.from(
+      _trustCookiesByUser[normalized] ?? const <String, String>{},
+    );
+    var changed = false;
+    sessionCookies.forEach((name, cookie) {
+      if (_ephemeralAuthCookieNames.contains(name.toLowerCase())) return;
+      if (!isActiveCookie(cookie)) return;
+      if (trustMap[name] != cookie.value) {
+        trustMap[name] = cookie.value;
+        changed = true;
+      }
+    });
+    if (!changed || trustMap.isEmpty) return;
+    _trustCookiesByUser[normalized] = trustMap;
+    try {
+      await _secureStorage.write(
+        key: 'hznu_trust_cookies_$normalized',
+        value: jsonEncode(trustMap),
+      );
+    } on Object {
+      // 持久化失败仍保留内存态信任 Cookie
+    }
+  }
+
+  @visibleForTesting
+  static Future<void> clearTrustCookies(String username) async {
+    final normalized = username.trim();
+    _trustCookiesByUser.remove(normalized);
+    try {
+      await _secureStorage.delete(key: 'hznu_trust_cookies_$normalized');
+    } on Object {
+      // 安全存储清理异常时忽略
+    }
+  }
+
   /// 取出并消费一次本次登录已颁发的初始 ticket 回调地址
   static Uri? takeInitialTicketUrl(Cookie ssoCookie) {
     return _initialTicketUris.remove('${ssoCookie.name}:${ssoCookie.value}');
@@ -245,6 +549,7 @@ class HznuAuth {
     Cookie castgcCookie,
     Uri service, {
     String context = '杭师大 CAS service 登录',
+    String? username,
   }) async {
     final uri = buildServiceLoginUri(service);
     final req = await httpClient.getUrl(uri).timeout(
@@ -253,6 +558,10 @@ class HznuAuth {
         );
     req.followRedirects = false;
     req.headers.set(HttpHeaders.userAgentHeader, desktopUserAgent);
+    if (username != null && username.trim().isNotEmpty) {
+      final trust = await _loadTrustCookies(username);
+      req.cookies.addAll(trust.values);
+    }
     req.cookies.add(Cookie(castgcCookie.name, castgcCookie.value));
 
     final resp = await req.close().timeout(
@@ -276,8 +585,13 @@ class HznuAuth {
         location != null &&
         location.isNotEmpty) {
       final callback = uri.resolve(location);
-      if (callback.queryParameters['ticket']?.isNotEmpty == true ||
-          location.contains('ticket=')) {
+      if (isReAuthLoginUri(callback)) {
+        throw AuthenticationExpiredException(
+          '$context：学校要求二次安全验证，请前往「设置」重新登录完成验证',
+          details: '重定向至 ${sanitizedRequestUri(callback)}',
+        );
+      }
+      if (isExternalTicketRedirect(callback)) {
         return callback;
       }
     }
@@ -471,6 +785,538 @@ class HznuAuth {
         .join('&');
   }
 
+  static void _stashInitialTicket(Cookie cookie, Uri ticketUri) {
+    if (_initialTicketUris.length >= 16) {
+      _initialTicketUris.clear();
+    }
+    _initialTicketUris['${cookie.name}:${cookie.value}'] = ticketUri;
+  }
+
+  static Future<({int statusCode, String? location, String body})>
+      _postAuthForm(
+    HttpClient httpClient,
+    Uri uri,
+    Map<String, String> formData,
+    Map<String, Cookie> sessionCookies, {
+    required Uri refererUri,
+    required String context,
+  }) async {
+    final req = await httpClient.postUrl(uri).timeout(
+          const Duration(seconds: 8),
+          onTimeout: () => throw requestTimeout('$context超时'),
+        );
+    req.followRedirects = false;
+    req.headers
+      ..contentType = ContentType(
+        'application',
+        'x-www-form-urlencoded',
+        charset: 'utf-8',
+      )
+      ..set(HttpHeaders.userAgentHeader, desktopUserAgent)
+      ..set(HttpHeaders.refererHeader, refererUri.toString())
+      ..set('Origin', casBaseUrl)
+      ..set('X-Requested-With', 'XMLHttpRequest');
+    req.cookies.addAll(sessionCookies.values);
+
+    final encoded = utf8.encode(_encodeFormData(formData));
+    req.contentLength = encoded.length;
+    req.add(encoded);
+
+    final resp = await req.close().timeout(
+          const Duration(seconds: 8),
+          onTimeout: () => throw requestTimeout('$context响应超时'),
+        );
+    _mergeCookies(sessionCookies, resp.cookies);
+    final location = resp.headers.value(HttpHeaders.locationHeader);
+    final body = await readResponseBody(resp, context: context);
+    return (statusCode: resp.statusCode, location: location, body: body);
+  }
+
+  /// 完整执行杭师大统一认证二次安全验证（`reAuthCheck/reAuthLoginView.do` ->
+  /// `reAuthSubmit.do` -> `/authserver/login?service=...`），对齐官方 `reAuth.js`。
+  static Future<Cookie> _completeReAuth({
+    required HttpClient httpClient,
+    required Uri reAuthUri,
+    required Map<String, Cookie> sessionCookies,
+    required String username,
+    required String password,
+    required String? fallbackSalt,
+    required Uri refererUri,
+  }) async {
+    // 1. 拉取 reAuthLoginView.do 页面，解析 reAuthParams 与可用验证方式
+    final viewReq = await httpClient.getUrl(reAuthUri).timeout(
+          const Duration(seconds: 8),
+          onTimeout: () => throw requestTimeout('加载二次安全验证页超时'),
+        );
+    viewReq.followRedirects = false;
+    viewReq.headers
+      ..set(HttpHeaders.userAgentHeader, desktopUserAgent)
+      ..set(HttpHeaders.refererHeader, refererUri.toString());
+    viewReq.cookies.addAll(sessionCookies.values);
+
+    final viewResp = await viewReq.close().timeout(
+          const Duration(seconds: 8),
+          onTimeout: () => throw requestTimeout('二次安全验证页响应超时'),
+        );
+    _mergeCookies(sessionCookies, viewResp.cookies);
+    final viewLoc = viewResp.headers.value(HttpHeaders.locationHeader);
+
+    Future<Cookie> finalizeAfterReAuth(
+      Uri? directTicketUri,
+      String targetService,
+    ) async {
+      await _saveTrustCookies(username, sessionCookies);
+      Uri? ticketUri = directTicketUri;
+
+      if (ticketUri == null) {
+        final serviceUri = Uri.tryParse(targetService) ??
+            Uri.parse('$jwxtBaseUrl$jwxtSsoPath');
+        Uri loginUri = buildServiceLoginUri(serviceUri);
+
+        for (var hop = 0; hop < 4; hop++) {
+          final req = await httpClient.getUrl(loginUri).timeout(
+                const Duration(seconds: 8),
+                onTimeout: () => throw requestTimeout('二次验证后换取教务票据超时'),
+              );
+          req.followRedirects = false;
+          req.headers
+            ..set(HttpHeaders.userAgentHeader, desktopUserAgent)
+            ..set(HttpHeaders.refererHeader, reAuthUri.toString());
+          req.cookies.addAll(sessionCookies.values);
+
+          final resp = await req.close().timeout(
+                const Duration(seconds: 8),
+                onTimeout: () => throw requestTimeout('二次验证后换取教务票据响应超时'),
+              );
+          _mergeCookies(sessionCookies, resp.cookies);
+          await _saveTrustCookies(username, sessionCookies);
+          final loc = resp.headers.value(HttpHeaders.locationHeader);
+          await resp.drain<void>();
+
+          DiagnosticLogService.instance.record(
+            module: 'HznuAuth',
+            operation: 'reAuthFinalize',
+            requestUri: loginUri,
+            statusCode: resp.statusCode,
+            location: loc,
+            message: 'hop=$hop, cookies=${sessionCookies.keys.join(",")}',
+          );
+
+          if (isHttpRedirectStatus(resp.statusCode) &&
+              loc != null &&
+              loc.isNotEmpty) {
+            final nextUri = loginUri.resolve(loc);
+            if (isExternalTicketRedirect(nextUri)) {
+              ticketUri = nextUri;
+              break;
+            }
+            if (isReAuthLoginUri(nextUri)) {
+              throw LoginException(
+                '二次安全验证尚未生效，请重试或先在手机浏览器打开 authserver.hznu.edu.cn 完成验证后再试。',
+              );
+            }
+            if (nextUri.host.toLowerCase() == 'authserver.hznu.edu.cn') {
+              loginUri = nextUri;
+              continue;
+            }
+          }
+          break;
+        }
+      }
+
+      final activeCastgc = sessionCookies['CASTGC'];
+      if (activeCastgc != null && isActiveCookie(activeCastgc)) {
+        if (ticketUri != null) {
+          _stashInitialTicket(activeCastgc, ticketUri);
+        }
+        return activeCastgc;
+      }
+      if (ticketUri != null) {
+        final marker = Cookie(
+          'hznu_ticket',
+          'pending_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        _stashInitialTicket(marker, ticketUri);
+        return marker;
+      }
+      throw LoginException('二次安全验证后未能取得统一认证会话，请重新登录。');
+    }
+
+    if (isHttpRedirectStatus(viewResp.statusCode) &&
+        viewLoc != null &&
+        viewLoc.isNotEmpty) {
+      await viewResp.drain<void>();
+      final resolved = reAuthUri.resolve(viewLoc);
+      if (isExternalTicketRedirect(resolved)) {
+        return await finalizeAfterReAuth(
+          resolved,
+          '$jwxtBaseUrl$jwxtSsoPath',
+        );
+      }
+      throw LoginException(
+        '二次安全验证页发生了意外跳转 (${sanitizedRequestUri(resolved)})，请重新登录。',
+      );
+    }
+
+    final viewHtml = await readResponseBody(viewResp, context: '二次安全验证页');
+    final info = parseReAuthPage(
+      viewHtml,
+      reAuthUri,
+      fallbackUsername: username,
+      fallbackService: '$jwxtBaseUrl$jwxtSsoPath',
+      fallbackSalt: fallbackSalt,
+    );
+
+    DiagnosticLogService.instance.record(
+      module: 'HznuAuth',
+      operation: 'reAuthView',
+      requestUri: reAuthUri,
+      statusCode: viewResp.statusCode,
+      message: 'reAuthType=${info.reAuthType}, '
+          'isMultifactor=${info.isMultifactor}, '
+          'ipAnomaly=${info.ipAnomaly}, '
+          'isSleepAccount=${info.isSleepAccount}, '
+          'hasNoticeBtn=${info.hasNoticeTrustBtn}, '
+          'noneAuthType=${info.noneAuthType}, '
+          'interactive=${info.availableInteractiveMethods.map((m) => m.type).join(",")}',
+    );
+
+    if (info.noneAuthType) {
+      final tip = info.noneAuthTypeDec?.trim();
+      throw LoginException(
+        tip != null && tip.isNotEmpty
+            ? '杭师大统一认证：$tip'
+            : '当前账号未绑定可用的二次安全验证方式，请先在手机浏览器打开 authserver.hznu.edu.cn 完成手机号/邮箱绑定。',
+      );
+    }
+
+    Future<({bool ok, String? errorMessage, Uri? directTicketUri})>
+        submitReAuth({
+      required String reAuthType,
+      String encryptedPassword = '',
+      String dynamicCode = '',
+      String otpCode = '',
+      required bool trustDevice,
+    }) async {
+      final submitUri =
+          Uri.parse('$casBaseUrl/authserver/reAuthCheck/reAuthSubmit.do');
+      final form = <String, String>{
+        'service': info.service,
+        'reAuthType': reAuthType,
+        'isMultifactor': reAuthType == '19' ? 'true' : info.isMultifactor,
+        'password': encryptedPassword,
+        'dynamicCode': dynamicCode,
+        'uuid': '',
+        'answer1': '',
+        'answer2': '',
+        'otpCode': otpCode,
+      };
+      if (reAuthType == '19') {
+        form['skipTmpReAuth'] = trustDevice ? 'true' : 'false';
+      } else if (trustDevice &&
+          (info.isSleepAccount.isEmpty || info.isSleepAccount == '0')) {
+        form['skipTmpReAuth'] = 'true';
+      }
+
+      final res = await _postAuthForm(
+        httpClient,
+        submitUri,
+        form,
+        sessionCookies,
+        refererUri: reAuthUri,
+        context: '提交二次安全验证',
+      );
+
+      String code = '';
+      String msg = '';
+      try {
+        final decoded = jsonDecode(res.body);
+        if (decoded is Map) {
+          code = decoded['code']?.toString() ?? '';
+          msg = (decoded['msg'] ?? decoded['message'] ?? '').toString().trim();
+          final failed = code == 'reAuth_failed' ||
+              code == 'reAuth_unauthorized' ||
+              code == '0' ||
+              decoded['success'] == false;
+          DiagnosticLogService.instance.record(
+            module: 'HznuAuth',
+            operation: 'reAuthSubmit',
+            requestUri: submitUri,
+            statusCode: res.statusCode,
+            location: res.location,
+            message: 'reAuthType=$reAuthType, trust=$trustDevice, '
+                'code=$code, cookies=${sessionCookies.keys.join(",")}',
+          );
+          if (failed) {
+            return (
+              ok: false,
+              errorMessage: msg.isNotEmpty ? msg : '二次安全验证未通过，请核对后重试',
+              directTicketUri: null,
+            );
+          }
+          return (ok: true, errorMessage: null, directTicketUri: null);
+        }
+      } on FormatException {
+        // 非 JSON 响应，按状态码和重定向兜底判断
+      }
+
+      DiagnosticLogService.instance.record(
+        module: 'HznuAuth',
+        operation: 'reAuthSubmit',
+        requestUri: submitUri,
+        statusCode: res.statusCode,
+        location: res.location,
+        message: 'reAuthType=$reAuthType, trust=$trustDevice, nonJson=true',
+      );
+
+      if (isHttpRedirectStatus(res.statusCode) &&
+          res.location != null &&
+          res.location!.isNotEmpty) {
+        final next = submitUri.resolve(res.location!);
+        return (
+          ok: true,
+          errorMessage: null,
+          directTicketUri: isExternalTicketRedirect(next) ? next : null,
+        );
+      }
+      if (res.statusCode >= 200 &&
+          res.statusCode < 300 &&
+          !res.body.contains('reAuth_failed') &&
+          !res.body.contains('reAuth_unauthorized')) {
+        return (ok: true, errorMessage: null, directTicketUri: null);
+      }
+      return (
+        ok: false,
+        errorMessage: '二次安全验证提交失败 (HTTP ${res.statusCode})',
+        directTicketUri: null,
+      );
+    }
+
+    Future<String?> switchReAuthType(String targetType) async {
+      final switchUri =
+          Uri.parse('$casBaseUrl/authserver/reAuthCheck/changeReAuthType.do');
+      final res = await _postAuthForm(
+        httpClient,
+        switchUri,
+        {
+          'isMultifactor': info.isMultifactor,
+          'reAuthType': targetType,
+          'service': info.service,
+        },
+        sessionCookies,
+        refererUri: reAuthUri,
+        context: '切换二次验证方式',
+      );
+      try {
+        final decoded = jsonDecode(res.body);
+        if (decoded is Map) {
+          final codeStr = decoded['code']?.toString() ?? '';
+          if (codeStr == '1') return null;
+          final msg = (decoded['message'] ?? decoded['msg'] ?? '')
+              .toString()
+              .trim();
+          return msg.isNotEmpty ? msg : '切换验证方式失败';
+        }
+      } on FormatException {
+        // 忽略非 JSON 响应，按状态码兜底
+      }
+      return res.statusCode >= 200 && res.statusCode < 300
+          ? null
+          : '切换验证方式失败 (HTTP ${res.statusCode})';
+    }
+
+    Future<ReAuthSendResult> sendDynamicCode(String activeType) async {
+      final codeTypeName = authCodeTypeNameFor(activeType);
+      if (codeTypeName == null) {
+        return const ReAuthSendResult(
+          ok: false,
+          message: '当前验证方式无需发送动态码',
+        );
+      }
+      final sendUri = Uri.parse(
+        '$casBaseUrl/authserver/dynamicCode/getDynamicCodeByReauth.do',
+      );
+      final res = await _postAuthForm(
+        httpClient,
+        sendUri,
+        {
+          'userName': info.reAuthUserId,
+          'authCodeTypeName': codeTypeName,
+        },
+        sessionCookies,
+        refererUri: reAuthUri,
+        context: '获取二次验证动态码',
+      );
+      try {
+        final decoded = jsonDecode(res.body);
+        if (decoded is Map) {
+          final resCode = decoded['res']?.toString() ?? '';
+          final baseMsg =
+              (decoded['returnMessage'] ?? decoded['msg'] ?? '').toString().trim();
+          final mobile = decoded['mobile']?.toString().trim() ?? '';
+          final codeTime =
+              int.tryParse(decoded['codeTime']?.toString() ?? '') ?? 60;
+          if (resCode == 'success') {
+            return ReAuthSendResult(
+              ok: true,
+              message: mobile.isNotEmpty ? '$baseMsg$mobile' : baseMsg,
+              cooldownSeconds: codeTime > 0 ? codeTime : 60,
+            );
+          }
+          if (resCode == 'wechat_success' || resCode == 'cpdaily_success') {
+            return ReAuthSendResult(
+              ok: true,
+              message: baseMsg.isNotEmpty ? baseMsg : '验证码已发送，请查收',
+              cooldownSeconds: 120,
+            );
+          }
+          if (resCode == 'other_success') {
+            return ReAuthSendResult(
+              ok: true,
+              message: baseMsg.isNotEmpty ? baseMsg : '验证码已发送，请查收',
+              cooldownSeconds: codeTime > 0 ? codeTime : 60,
+            );
+          }
+          if (resCode == 'code_time_fail') {
+            return ReAuthSendResult(
+              ok: false,
+              message: baseMsg.isNotEmpty ? baseMsg : '请求过于频繁，请稍候再试',
+              cooldownSeconds: codeTime > 0 ? codeTime : 30,
+            );
+          }
+          return ReAuthSendResult(
+            ok: false,
+            message: baseMsg.isNotEmpty ? baseMsg : '发送验证码失败，请稍后重试',
+          );
+        }
+      } on FormatException {
+        // 忽略非 JSON 响应
+      }
+      return ReAuthSendResult(
+        ok: false,
+        message: '发送验证码响应异常 (HTTP ${res.statusCode})',
+      );
+    }
+
+    // 路径 A：仅设备信任确认（reAuthType == '19'）
+    if (info.reAuthType == '19') {
+      final noticeRes = await submitReAuth(
+        reAuthType: '19',
+        trustDevice: true,
+      );
+      if (noticeRes.ok) {
+        return await finalizeAfterReAuth(
+          noticeRes.directTicketUri,
+          info.service,
+        );
+      }
+    }
+
+    // 路径 B：密码二次确认（默认 / 异地 ipAnomaly > 0 / reAuthType == 2 或 7）
+    final isPasswordReAuth = info.ipAnomaly > 0 ||
+        info.reAuthType == '2' ||
+        info.reAuthType == '7' ||
+        (info.reAuthType.isEmpty && !info.hasNoticeTrustBtn);
+    if (isPasswordReAuth) {
+      final salt = info.pwdEncryptSalt;
+      final encPwd = (salt != null && salt.isNotEmpty)
+          ? encryptPassword(password, salt)
+          : password;
+      final pwdRes = await submitReAuth(
+        reAuthType: '2',
+        encryptedPassword: encPwd,
+        trustDevice: true,
+      );
+      if (pwdRes.ok) {
+        return await finalizeAfterReAuth(
+          pwdRes.directTicketUri,
+          info.service,
+        );
+      }
+      if (info.availableInteractiveMethods.isEmpty) {
+        throw LoginException(
+          '杭师大二次安全验证失败：${pwdRes.errorMessage ?? '请重试或在浏览器打开 authserver.hznu.edu.cn 登录'}',
+        );
+      }
+    }
+
+    // 路径 C：交互式动态码（手机短信/邮箱/企业微信/钉钉等）或 OTP 令牌
+    String? initialInteractiveType =
+        _interactiveReAuthMeta.containsKey(info.reAuthType)
+            ? info.reAuthType
+            : null;
+    final methods = List<ReAuthMethodOption>.from(
+      info.availableInteractiveMethods,
+    );
+    if (initialInteractiveType == null && methods.isNotEmpty) {
+      final target = methods.first.type;
+      final switchErr = await switchReAuthType(target);
+      if (switchErr != null && switchErr.isNotEmpty) {
+        throw LoginException('杭师大二次安全验证切换失败：$switchErr');
+      }
+      initialInteractiveType = target;
+    }
+
+    if (initialInteractiveType == null) {
+      // 若页面包含 noticeTrustBtn 作为最后兜底，再尝试一次设备信任确认
+      if (info.hasNoticeTrustBtn) {
+        final noticeRes = await submitReAuth(
+          reAuthType: '19',
+          trustDevice: true,
+        );
+        if (noticeRes.ok) {
+          return await finalizeAfterReAuth(
+            noticeRes.directTicketUri,
+            info.service,
+          );
+        }
+      }
+      throw LoginException(
+        '杭师大统一认证要求二次安全验证（类型 ${info.reAuthType.isEmpty ? '未知' : info.reAuthType}），'
+        '请先在手机浏览器打开 authserver.hznu.edu.cn 完成验证并信任设备后再试。',
+      );
+    }
+
+    final HznuReAuthPromptHandler promptHandler =
+        reAuthPromptOverride ?? ReAuthCodePortal.show;
+    if (reAuthPromptOverride == null &&
+        (GlobalStatus.isFirstScreenReq || navigatorKey.currentContext == null)) {
+      throw LoginException(
+        '杭师大统一认证触发了二次安全验证，请在应用内前往「设置」重新登录完成短信/动态码验证。',
+      );
+    }
+
+    Uri? directTicketUri;
+    final verified = await promptHandler(
+      initialType: initialInteractiveType,
+      methods: methods.isNotEmpty
+          ? methods
+          : [_methodOptionFor(initialInteractiveType)!],
+      onSendCode: sendDynamicCode,
+      onSwitchMethod: switchReAuthType,
+      showTrustOption:
+          info.isSleepAccount.isEmpty || info.isSleepAccount == '0',
+      onSubmit: (activeType, code, trustDevice) async {
+        final res = await submitReAuth(
+          reAuthType: activeType,
+          dynamicCode: activeType == '10' ? '' : code,
+          otpCode: activeType == '10' ? code : '',
+          trustDevice: trustDevice,
+        );
+        if (!res.ok) {
+          return res.errorMessage ?? '验证码不正确，请重新输入';
+        }
+        directTicketUri = res.directTicketUri;
+        return null;
+      },
+    );
+
+    if (!verified) {
+      throw LoginException('已取消二次安全验证，登录未完成。');
+    }
+    return await finalizeAfterReAuth(directTicketUri, info.service);
+  }
+
   /// 执行认证握手
   static Future<Cookie?> _doLogin(
       HttpClient httpClient, String rawUsername, String rawPassword) async {
@@ -483,8 +1329,8 @@ class HznuAuth {
     }
 
     try {
-      // 1. 访问统一认证入口，手动跟随重定向以收集完整有效 session cookies
-      final sessionCookies = <String, Cookie>{};
+      // 1. 预加载本设备已保存的信任 Cookie，再访问统一认证入口收集完整 session cookies
+      final sessionCookies = await _loadTrustCookies(username);
       Uri currentUri = casServiceLoginUri;
       HttpClientResponse resp1;
       const maxRedirects = 10;
@@ -506,9 +1352,30 @@ class HznuAuth {
         if (isHttpRedirectStatus(resp1.statusCode) &&
             loc != null &&
             redirectCount < maxRedirects) {
+          final nextUri = currentUri.resolve(loc);
+          if (isExternalTicketRedirect(nextUri)) {
+            await resp1.drain<void>();
+            final existingCastgc = sessionCookies['CASTGC'];
+            if (existingCastgc != null && isActiveCookie(existingCastgc)) {
+              _stashInitialTicket(existingCastgc, nextUri);
+              return existingCastgc;
+            }
+          }
+          if (isReAuthLoginUri(nextUri)) {
+            await resp1.drain<void>();
+            return await _completeReAuth(
+              httpClient: httpClient,
+              reAuthUri: nextUri,
+              sessionCookies: sessionCookies,
+              username: username,
+              password: password,
+              fallbackSalt: null,
+              refererUri: currentUri,
+            );
+          }
           await resp1.drain<void>();
           redirectCount++;
-          currentUri = currentUri.resolve(loc);
+          currentUri = nextUri;
           continue;
         }
         break;
@@ -645,11 +1512,15 @@ class HznuAuth {
         }
         _mergeCookies(sessionCookies, postResp.cookies);
 
-        final hasTicketRedirect = isRedirectStatus &&
-            redirectLocation != null &&
-            (redirectLocation.contains('ticket=') ||
-                redirectLocation.contains('jznewsixlogin') ||
-                redirectLocation.contains('login_sso'));
+        final redirectUri = (isRedirectStatus &&
+                redirectLocation != null &&
+                redirectLocation.isNotEmpty)
+            ? currentUri.resolve(redirectLocation)
+            : null;
+        final isReAuthRedirect =
+            redirectUri != null && isReAuthLoginUri(redirectUri);
+        final hasTicketRedirect =
+            redirectUri != null && isExternalTicketRedirect(redirectUri);
 
         DiagnosticLogService.instance.record(
           module: 'HznuAuth',
@@ -659,43 +1530,51 @@ class HznuAuth {
           location: redirectLocation,
           message: 'attempt=$attempt, '
               'hasCastgc=${validCastgc != null}, '
+              'isReAuthRedirect=$isReAuthRedirect, '
               'hasTicketRedirect=$hasTicketRedirect, '
               'needCaptcha=${captchaState.isNeed || captchaCode != null}',
         );
 
+        // A0. 若服务端下发 CASTGC 的同时跳转至二次安全验证（reAuthLoginView.do），必须先完成二次验证再换票
+        if (isReAuthRedirect && redirectUri != null) {
+          await postResp.drain<void>();
+          return await _completeReAuth(
+            httpClient: httpClient,
+            reAuthUri: redirectUri,
+            sessionCookies: sessionCookies,
+            username: username,
+            password: password,
+            fallbackSalt: currentSalt,
+            refererUri: currentUri,
+          );
+        }
+
         // A. 优先返回有效 CASTGC，同时暂存一次性 ticket 回调 URI 供首次教务登录直接消费
         if (validCastgc != null) {
           await postResp.drain<void>();
-          if (hasTicketRedirect && redirectLocation != null) {
-            final ticketUri = currentUri.resolve(redirectLocation);
-            if (_initialTicketUris.length >= 16) {
-              _initialTicketUris.clear();
-            }
-            _initialTicketUris['${validCastgc.name}:${validCastgc.value}'] =
-                ticketUri;
+          await _saveTrustCookies(username, sessionCookies);
+          if (hasTicketRedirect && redirectUri != null) {
+            _stashInitialTicket(validCastgc, redirectUri);
           }
           return validCastgc;
         }
 
         // B. 未下发 CASTGC 但 302 带有教务 ticket：安全存入一次性槽位，避免非法字符塞进 Cookie 值
-        if (hasTicketRedirect && redirectLocation != null) {
+        if (hasTicketRedirect && redirectUri != null) {
           await postResp.drain<void>();
-          final ticketUri = currentUri.resolve(redirectLocation);
+          await _saveTrustCookies(username, sessionCookies);
           final marker = Cookie(
             'hznu_ticket',
             'pending_${DateTime.now().microsecondsSinceEpoch}',
           );
-          if (_initialTicketUris.length >= 16) {
-            _initialTicketUris.clear();
-          }
-          _initialTicketUris['${marker.name}:${marker.value}'] = ticketUri;
+          _stashInitialTicket(marker, redirectUri);
           return marker;
         }
 
-        // C. 若 302 跳转到非 ticket 页面（如强制修改弱密码、完善手机号/邮箱、二次验证）
-        if (isRedirectStatus && redirectLocation != null) {
+        // C. 若 302 跳转到非 ticket 页面（如强制修改弱密码、完善手机号/邮箱、其他安全拦截）
+        if (redirectUri != null) {
           await postResp.drain<void>();
-          final locLower = redirectLocation.toLowerCase();
+          final locLower = redirectLocation!.toLowerCase();
           if (locLower.contains('password') ||
               locLower.contains('improve') ||
               locLower.contains('perfect') ||
@@ -705,7 +1584,7 @@ class HznuAuth {
                 '杭师大统一身份认证要求先完善安全信息或修改弱密码，请先在手机浏览器打开 authserver.hznu.edu.cn 登录后再试。');
           }
           throw LoginException(
-              '杭师大统一认证发生了未预期跳转 (${sanitizedRequestUri(currentUri.resolve(redirectLocation))})，请先在手机浏览器登录 authserver.hznu.edu.cn 检查账号状态。');
+              '杭师大统一认证发生了未预期跳转 (${sanitizedRequestUri(redirectUri)})，请先在手机浏览器登录 authserver.hznu.edu.cn 检查账号状态。');
         }
 
         // D. 解析认证失败页面中的准确错误提示（遍历所有 showErrorTip，跳过空节点）
