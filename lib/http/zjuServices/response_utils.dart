@@ -51,6 +51,9 @@ bool locationIndicatesAuthenticationFailure(String? location) {
   if (location == null) return false;
   final normalized = location.toLowerCase();
   return normalized.contains('identity.zju.edu.cn') ||
+      normalized.contains('authserver.hznu.edu.cn') ||
+      normalized.contains('atrust.hznu.edu.cn') ||
+      normalized.contains('authserver/login') ||
       normalized.contains('cas/login') ||
       normalized.contains('auth/realms/zju');
 }

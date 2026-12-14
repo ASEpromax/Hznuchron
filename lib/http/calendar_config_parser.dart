@@ -100,7 +100,7 @@ Map<String, dynamic> decodeAndValidateCalendarConfig(
   if (startEnd == null || startEnd.length != 4) {
     throw FormatException('$context：startEnd 应包含四个日期');
   }
-  if (sessionTime == null || sessionTime.length < 15) {
+  if (sessionTime == null || sessionTime.length < 14) {
     throw FormatException('$context：sessionTime 缺失或节次数不足');
   }
   return config;
@@ -123,7 +123,7 @@ String buildSafeDefaultCalendarConfig(
   final secondEnd = secondStart.add(const Duration(days: 55));
 
   final templateTimes = asDynamicList(template?['sessionTime']);
-  final sessionTime = templateTimes != null && templateTimes.length >= 15
+  final sessionTime = templateTimes != null && templateTimes.length >= 14
       ? templateTimes
       : _defaultSessionTime;
   return jsonEncode({

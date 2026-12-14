@@ -156,6 +156,7 @@ class UgrsSpider implements Spider {
       loginErrorMessages[0] = exceptionFrom(
         error,
         context: "无法登录统一身份认证",
+        requestUri: HznuAuth.casServiceLoginUri,
         stackTrace: stackTrace,
       ).toString();
       return null;
@@ -188,6 +189,9 @@ class UgrsSpider implements Spider {
 
     final ssoRejected = serviceErrors.whereType<String>().any((error) {
       final normalized = error.toLowerCase();
+      if (normalized.contains('atrust') || normalized.contains('校外网络')) {
+        return false;
+      }
       return normalized.contains('未获得 cas ticket') ||
           normalized.contains('登录态失效') ||
           normalized.contains('统一身份认证凭据无效');
@@ -348,6 +352,37 @@ class UgrsSpider implements Spider {
     return source == null ? error.toString() : '$source $error';
   }
 
+  /// 从学号解析入学年份：
+  /// - 杭师大本科/研究生学号多以 4 位入学年份开头（如 `2024211401017` → `2024`）
+  /// - 兼容旧式 10 位学号（第 2–3 位为年份，如 `3240101234` → `2024`）
+  /// - 无法解析时回退到近 4 学年，避免整次刷新被直接阻断
+  @visibleForTesting
+  static int parseEnrollmentYear(String rawUsername, DateTime now) {
+    final username = rawUsername.trim();
+    const minYear = 2010;
+    final maxYear = now.year + 1;
+
+    final fourDigitMatch = RegExp(r'^(20\d{2})\d{4,}$').firstMatch(username);
+    if (fourDigitMatch != null) {
+      final parsed = int.parse(fourDigitMatch.group(1)!);
+      if (parsed >= minYear && parsed <= maxYear) {
+        return parsed;
+      }
+    }
+
+    if (username.length >= 3 && RegExp(r'^[123]\d{2}').hasMatch(username)) {
+      final parsed = int.tryParse(username.substring(1, 3));
+      if (parsed != null) {
+        final year = parsed + 2000;
+        if (year >= minYear && year <= maxYear) {
+          return year;
+        }
+      }
+    }
+
+    return academicYearStartFor(now) - 3;
+  }
+
   @override
   Future<EverythingTuple> getEverything(
       {void Function(EverythingTuple partial)? onProgress}) async {
@@ -366,14 +401,7 @@ class UgrsSpider implements Spider {
     }
 
     final now = DateTime.now();
-    final enrollmentDigits =
-        _username.length >= 3 ? _username.substring(1, 3) : '';
-    final parsedEnrollmentYear = int.tryParse(enrollmentDigits);
-    if (parsedEnrollmentYear == null) {
-      return Tuple7(loginErrorMessages, <String?>['无法解析学号中的入学年份：$_username'],
-          outSemesters, outGrades, outMajorGrade, outSpecialDates, outTodos);
-    }
-    var yearEnroll = parsedEnrollmentYear + 2000;
+    var yearEnroll = parseEnrollmentYear(_username, now);
     var yearGraduate = yearEnroll + 7;
     final timetableYearPlan = timetableAcademicYearPlan(
       now: now,
@@ -593,7 +621,9 @@ class UgrsSpider implements Spider {
         }
       }
 
-      for (var season in ['1|秋', '1|冬', '2|春', '2|夏']) {
+      // 杭师大正方教务按两学期（xqm=3 第一学期、xqm=12 第二学期）查询，
+      // 不再按浙大四短学期重复请求同一学期两次。
+      for (var season in ['1|秋冬', '2|春夏']) {
         if (timetableFetches.isEmpty) {
           timetableFetches.add(handleTimetable(season));
         } else {

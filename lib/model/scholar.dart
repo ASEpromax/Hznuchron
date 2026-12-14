@@ -40,7 +40,8 @@ class Scholar {
   String? password;
   Spider? _spider;
 
-  bool get isGrs => !username!.startsWith('3');
+  // 杭师大版统一走 UgrsSpider；原浙大版 `!startsWith('3')` 会把 20xx 开头的杭师大本科生误判为研究生。
+  bool get isGrs => _spider is GrsSpider;
 
   // 按学期整理好的学业信息，包括该学期的所有科目、考试、课表、均绩等
   List<Semester> semesters = <Semester>[];

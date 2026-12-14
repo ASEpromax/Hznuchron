@@ -12,6 +12,7 @@ class LoginForm extends StatelessWidget {
   final TextEditingController passwordController = TextEditingController();
   final _optionController = Get.find<OptionController>(tag: 'optionController');
   final buttonPressed = false.obs;
+  final obscurePassword = true.obs;
 
   LoginForm({super.key});
 
@@ -52,7 +53,10 @@ class LoginForm extends StatelessWidget {
                         height: 48,
                         child: CupertinoTextField(
                           controller: usernameController,
-                          keyboardType: TextInputType.number,
+                          keyboardType: TextInputType.text,
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          textCapitalization: TextCapitalization.none,
                           prefix: Container(
                               padding: const EdgeInsets.only(left: 12),
                               child: Text('学号',
@@ -70,91 +74,117 @@ class LoginForm extends StatelessWidget {
                     const SizedBox(height: 16),
                     SizedBox(
                         height: 48,
-                        child: CupertinoTextField(
-                          controller: passwordController,
-                          obscureText: true,
-                          prefix: Container(
-                            padding: const EdgeInsets.only(left: 12),
-                            child: Text('密码',
-                                style: CupertinoTheme.of(context)
-                                    .textTheme
-                                    .textStyle),
-                          ),
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                          decoration: BoxDecoration(
-                            color: brightness == Brightness.light
-                                ? CupertinoColors.systemBackground
-                                : CupertinoColors.secondarySystemBackground,
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                        )),
+                        child: Obx(() => CupertinoTextField(
+                              controller: passwordController,
+                              obscureText: obscurePassword.value,
+                              autocorrect: false,
+                              enableSuggestions: false,
+                              textCapitalization: TextCapitalization.none,
+                              prefix: Container(
+                                padding: const EdgeInsets.only(left: 12),
+                                child: Text('密码',
+                                    style: CupertinoTheme.of(context)
+                                        .textTheme
+                                        .textStyle),
+                              ),
+                              suffix: CupertinoButton(
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 10),
+                                minimumSize: Size.zero,
+                                onPressed: () => obscurePassword.value =
+                                    !obscurePassword.value,
+                                child: Icon(
+                                  obscurePassword.value
+                                      ? CupertinoIcons.eye
+                                      : CupertinoIcons.eye_slash,
+                                  size: 20,
+                                  color: CupertinoColors.secondaryLabel,
+                                ),
+                              ),
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 12),
+                              decoration: BoxDecoration(
+                                color: brightness == Brightness.light
+                                    ? CupertinoColors.systemBackground
+                                    : CupertinoColors.secondarySystemBackground,
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                            ))),
                     const SizedBox(height: 16),
                     Obx(() => CupertinoButton(
-                        onPressed: () async {
-                          buttonPressed.value = true;
-                          var scholar = Get.find<Rx<Scholar>>(tag: 'scholar');
-                          scholar.update((val) {
-                            val!.username = usernameController.value.text;
-                            val.password = passwordController.value.text;
-                            val.login().then((value) async {
-                              // ===== MOD: 判据只看统一身份认证（见 LoginCriteria）=====
-                              // 以前要求所有子站都登录成功，教务网一崩就「登录失败」并
-                              // 卡在登录页；现在身份通过就进 App，子站失败只做提示。
-                              if (LoginCriteria.succeeded(value)) {
-                                await val.refresh(
-                                    onPartialUpdate: scholar.refresh);
-                                scholar.refresh();
-                                buttonPressed.value = false;
-                                _optionController.pushOnGradeChange =
-                                    PlatformFeatures.hasBackgroundRefresh;
-                                if (context.mounted) {
-                                  Navigator.of(context).pop();
-                                }
-                                final hint =
-                                    LoginCriteria.degradedHint(value);
-                                if (hint.isNotEmpty && context.mounted) {
-                                  showCupertinoDialog(
-                                      context: context,
-                                      builder: (context) => CupertinoAlertDialog(
-                                            title: const Text('部分模块暂不可用'),
-                                            content: Text(hint),
+                        onPressed: buttonPressed.value
+                            ? null
+                            : () async {
+                                buttonPressed.value = true;
+                                var scholar =
+                                    Get.find<Rx<Scholar>>(tag: 'scholar');
+                                final trimmedUsername =
+                                    usernameController.text.trim();
+                                final rawPassword = passwordController.text;
+                                scholar.update((val) {
+                                  val!.username = trimmedUsername;
+                                  val.password = rawPassword;
+                                });
+                                try {
+                                  final val = scholar.value;
+                                  final value = await val.login();
+                                  // ===== MOD: 判据只看统一身份认证（见 LoginCriteria）=====
+                                  // 身份通过就进 App，子站（如校外 aTrust 拦截教务网）失败只做提示。
+                                  if (LoginCriteria.succeeded(value)) {
+                                    await val.refresh(
+                                        onPartialUpdate: scholar.refresh);
+                                    scholar.refresh();
+                                    _optionController.pushOnGradeChange =
+                                        PlatformFeatures.hasBackgroundRefresh;
+                                    if (context.mounted) {
+                                      Navigator.of(context).pop();
+                                    }
+                                    final hint =
+                                        LoginCriteria.degradedHint(value);
+                                    if (hint.isNotEmpty && context.mounted) {
+                                      showCupertinoDialog(
+                                          context: context,
+                                          builder: (context) =>
+                                              CupertinoAlertDialog(
+                                                title: const Text('部分模块暂不可用'),
+                                                content: Text(hint),
+                                                actions: [
+                                                  CupertinoDialogAction(
+                                                    child: const Text('知道了'),
+                                                    onPressed: () =>
+                                                        Navigator.of(context)
+                                                            .pop(),
+                                                  ),
+                                                ],
+                                              ));
+                                    }
+                                  } else {
+                                    if (!context.mounted) return;
+                                    showCupertinoDialog(
+                                        context: context,
+                                        builder: (context) {
+                                          return CupertinoAlertDialog(
+                                            title: const Text('登录失败'),
+                                            content: Text(value
+                                                .where((e) => e != null)
+                                                .fold('', (p, v) => '$p\n$v')
+                                                .trim()),
                                             actions: [
                                               CupertinoDialogAction(
-                                                child: const Text('知道了'),
-                                                onPressed: () => Navigator.of(
-                                                        context)
-                                                    .pop(),
-                                              ),
+                                                child: const Text('确定'),
+                                                onPressed: () async {
+                                                  Navigator.of(context).pop();
+                                                },
+                                              )
                                             ],
-                                          ));
+                                          );
+                                        });
+                                  }
+                                  await ECardWidgetMessenger.update();
+                                } finally {
+                                  buttonPressed.value = false;
                                 }
-                              } else {
-                                buttonPressed.value = false;
-                                if (!context.mounted) return;
-                                showCupertinoDialog(
-                                    context: context,
-                                    builder: (context) {
-                                      return CupertinoAlertDialog(
-                                        title: const Text('登录失败'),
-                                        content: Text(value
-                                            .where((e) => e != null)
-                                            .fold('', (p, v) => '$p\n$v')
-                                            .trim()),
-                                        actions: [
-                                          CupertinoDialogAction(
-                                            child: const Text('确定'),
-                                            onPressed: () async {
-                                              Navigator.of(context).pop();
-                                            },
-                                          )
-                                        ],
-                                      );
-                                    });
-                              }
-                              ECardWidgetMessenger.update();
-                            });
-                          });
-                        },
+                              },
                         color: buttonPressed.value
                             ? CupertinoColors.inactiveGray
                             : CupertinoColors.activeBlue,

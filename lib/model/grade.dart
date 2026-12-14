@@ -112,6 +112,44 @@ class Grade {
     return grade;
   }
 
+  /// 解析新版正方教务成绩条目（兼容含 `xkkh` 的旧格式与含 `xnm`/`xqm`/`kch`/`jxb_id` 的正方格式）
+  factory Grade.fromZhengfang(
+    Map<String, dynamic> json, {
+    bool forceMajor = false,
+  }) {
+    final existingXkkh = asString(json['xkkh']);
+    if (existingXkkh != null && existingXkkh.isNotEmpty) {
+      return forceMajor ? Grade.fromMajor(json) : Grade(json);
+    }
+
+    final xnm = asString(json['xnm'])?.trim() ?? '';
+    final xqmRaw =
+        asString(json['xqm'])?.trim() ?? asString(json['xqmmc'])?.trim() ?? '';
+    final term = (xqmRaw == '12' || xqmRaw == '2') ? '2' : '1';
+    final yearStart = int.tryParse(xnm);
+    final semPrefix = yearStart != null
+        ? '($yearStart-${yearStart + 1}-$term)'
+        : '(2000-2001-$term)';
+    final courseCode = asString(json['kch'])?.trim() ??
+        asString(json['kch_id'])?.trim() ??
+        asString(json['jxb_id'])?.trim() ??
+        'UNKNOWN';
+    final classId = asString(json['jxb_id'])?.trim() ?? '0';
+
+    final kcxzmc = asString(json['kcxzmc']) ?? '';
+    final grade = Grade.empty()
+      ..id = '$semPrefix-$courseCode-$classId'
+      ..name = (asString(json['kcmc']) ?? '未知课程')
+          .replaceAll('(', '（')
+          .replaceAll(')', '）')
+      ..credit = asDouble(json['xf']) ?? 0.0
+      ..original = asString(json['cj']) ?? ''
+      ..fivePoint = asDouble(json['jd']) ?? 0.0
+      ..major = forceMajor || kcxzmc.contains('必修');
+    grade._completeDerivedFields();
+    return grade;
+  }
+
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,

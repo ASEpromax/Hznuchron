@@ -59,8 +59,8 @@ class Exam {
         final dateTimeText = asString(json['kssj']) ?? '';
         time = TimeHelper.parseExamDateTime(dateTimeText);
         dateLabel = TimeHelper.parseExamDateLabel(dateTimeText);
-        location = asString(json['jsmc']);
-        seat = asString(json['zwxh']);
+        location = asString(json['jsmc']) ?? asString(json['cdmc']);
+        seat = asString(json['zwxh']) ?? asString(json['zwh']);
         break;
     }
   }

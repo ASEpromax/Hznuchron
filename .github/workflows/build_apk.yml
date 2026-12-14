@@ -42,6 +42,9 @@ jobs:
           cat analyze.log >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
 
+      - name: 运行核心认证与解析单元测试
+        run: flutter test test/hznu_auth_test.dart test/calendar_config_parser_test.dart test/login_criteria_test.dart
+
       - name: 构建 Release APK (arm64)
         run: flutter build apk --release --target-platform android-arm64
 
@@ -55,16 +58,16 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.4.5
-          name: Hznuchron v1.4.5 (师大时间-修复统一身份认证302跳转识别与登录)
+          tag_name: v1.4.6
+          name: Hznuchron v1.4.6 (师大时间-彻底修复统一认证、教务SSO与正方课表解析)
           files: build/app/outputs/flutter-apk/*.apk
           body: |
-            ### 杭州师范大学专属《师大时间》（Hznuchron）v1.4.5 发布版
-            - 修复 Dart `HttpClientResponse.isRedirect` 不包含 HTTP 302 导致统一身份认证成功后无法识别并报错的问题
-            - 修复教务 SSO 302 重定向链状态码判定
-            - 统一身份认证登录页加载增加手动重定向跟随，确保 Session Cookies 完整保留
-            - 对接杭师大统一身份认证（CAS）与正方教务管理系统
-            - 适配杭师大 45 分钟标准节次作息与仓前/下沙/玉皇山校区楼宇
-            - 预设「杭师大蓝」品牌主色调
-            
+            ### 杭州师范大学专属《师大时间》（Hznuchron）v1.4.6 发布版
+            - 修复统一身份认证（CAS）空 `CASTGC=; Max-Age=0` Cookie 污染与误判、一次性 ticket 误缓存与特殊字符崩溃问题
+            - 增强 `pwdEncryptSalt` / `execution` / `lt` / `showErrorTip` 解析（兼容新主题与移动端模板，严禁取不到盐值时静默发明文密码）
+            - 对齐浏览器登录请求规范（单一致 `User-Agent`、显式 `Content-Length`、标准 URL 编码 `service`、同步验证码会话 Cookie、识别账号未激活与强制改密跳转）
+            - 修复杭师大正方教务 SSO（HTTPS/HTTP 多跳重定向、识别校外深信服 `aTrust 2.0` 网关并给出明确提示、开放 Android 内网明文回退权限）
+            - 修复杭师大 4 位年份学号（如 `2024...`）被误解析为 2002 级及被误判为研究生的问题，并补全正方教务 `xnm`/`xqm` 与课表/成绩/考试字段解析
+            - 修复登录页禁用自动联想/纠错、新增密码明文切换按钮与防重复提交，并停止向浙大 ZjuAm 发送校园卡请求
+
             点击下方 Assets 展开列表中的 `.apk` 即可直接下载安装。

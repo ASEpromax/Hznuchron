@@ -1,0 +1,497 @@
+import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:celechron/http/hznuServices/hznu_auth.dart';
+import 'package:celechron/http/hznuServices/hznu_jwxt.dart';
+import 'package:celechron/http/ugrs_spider.dart';
+import 'package:celechron/http/zjuServices/exceptions.dart';
+import 'package:celechron/model/exams_dto.dart';
+import 'package:celechron/model/grade.dart';
+import 'package:celechron/model/session.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+const _samplePcHtml = '''
+<div id="fidoLoginDiv">
+  <form id="loginFromId" action="/authserver/login">
+    <span id="showErrorTip"></span>
+    <input type="hidden" name="lt" id="lt" value="" />
+    <input type="hidden" id="execution" name="execution" value="e1s1" />
+  </form>
+</div>
+<div id="pwdLoginDiv">
+  <form id="pwdFromId" action="/authserver/login">
+    <span id="showErrorTip" class="form-error"></span>
+    <input type="hidden" id="_eventId" name="_eventId" value="submit" />
+    <input type="hidden" id="cllt" name="cllt" value="userNameLogin">
+    <input type="hidden" id="dllt" name="dllt" value="generalLogin">
+    <input type="hidden" id="lt" name="lt" value="LT-123" />
+    <input type="hidden" value="RJdlBIsoL6W2kosa" id="pwdEncryptSalt" />
+    <input type="hidden" name="execution" id="execution" value="e2s1" />
+  </form>
+</div>
+''';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUp(() {
+    FlutterSecureStorage.setMockInitialValues({});
+  });
+
+  group('HznuAuth HTML & Crypto parsing', () {
+    test('extractPwdEncryptSalt 支持属性乱序与 JS 变量回退', () {
+      expect(HznuAuth.extractPwdEncryptSalt(_samplePcHtml), 'RJdlBIsoL6W2kosa');
+
+      const reorderedMobile = '''
+        <input type="hidden" name="pwdEncryptSalt" data-x="1" value='AbCdEfGh12345678' />
+      ''';
+      expect(
+          HznuAuth.extractPwdEncryptSalt(reorderedMobile), 'AbCdEfGh12345678');
+
+      const jsFallback = '''
+        <script>var pwdDefaultEncryptSalt = "ZzYyXxWw11223344";</script>
+      ''';
+      expect(HznuAuth.extractPwdEncryptSalt(jsFallback), 'ZzYyXxWw11223344');
+    });
+
+    test('extractHiddenInputValue 优先从 pwdFromId 提取 execution 和 lt', () {
+      expect(HznuAuth.extractHiddenInputValue(_samplePcHtml, 'execution'),
+          'e2s1');
+      expect(HznuAuth.extractHiddenInputValue(_samplePcHtml, 'lt'), 'LT-123');
+    });
+
+    test('extractErrorMessage 跳过 FIDO 表单中的空 showErrorTip', () {
+      const errorHtml = '''
+        <div id="fidoLoginDiv"><span id="showErrorTip">   </span></div>
+        <div id="pwdLoginDiv"><span id="showErrorTip" class="form-error">您提供的用户名或者密码有误</span></div>
+      ''';
+      expect(HznuAuth.extractErrorMessage(errorHtml), '您提供的用户名或者密码有误');
+    });
+
+    test('encryptPassword 输出与官方 CryptoJS AES-128-CBC PKCS7 完全一致', () {
+      final cipher = HznuAuth.encryptPassword(
+        'MyPassword123!@#',
+        'e43YCggF2hwec2sy',
+        prefixOverride:
+            'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/',
+        ivOverride: '1234567890123456',
+      );
+      expect(
+        cipher,
+        'k8ff3mYjBJSAYJ+v15pMM1j3LOGOi5cE0DI0mL3mi3GPA5nohnncNk/ienB0Eo5mZMsYd8VmVgKWV4vblnQa3iiUfF2dXF1d0l60OJITwrjPXABAV9KWBNrbQrmTQuKZ',
+      );
+    });
+
+    test('isActiveCookie 正确过滤 Max-Age=0 与空值删除 Cookie', () {
+      final deleted = Cookie('CASTGC', '')..maxAge = 0;
+      final expired = Cookie('CASTGC', 'TGT-old')
+        ..expires = DateTime.now().subtract(const Duration(minutes: 1));
+      final valid = Cookie('CASTGC', 'TGT-valid-123');
+
+      expect(HznuAuth.isActiveCookie(deleted), isFalse);
+      expect(HznuAuth.isActiveCookie(expired), isFalse);
+      expect(HznuAuth.isActiveCookie(valid), isTrue);
+    });
+  });
+
+  group('HznuAuth HTTP handshake', () {
+    test('成功登录过滤 CASTGC=; Max-Age=0、发送单 UA 与 Content-Length、并暂存一次性 ticket',
+        () async {
+      const username = '2024211401017';
+      await HznuAuth.clearCachedSsoCookie(username);
+
+      final client = _ScriptedHttpClient()
+        ..expectGet(
+          HznuAuth.casServiceLoginUri,
+          _ScriptedResponse(
+            statusCode: HttpStatus.ok,
+            cookies: [
+              Cookie('route', 'node-a'),
+              Cookie('JSESSIONID', 'sess-1'),
+              Cookie('CASTGC', '')..maxAge = 0,
+            ],
+            body: _samplePcHtml,
+          ),
+        )
+        ..expectGetMatching(
+          (uri) =>
+              uri.path == '/authserver/checkNeedCaptcha.htl' &&
+              uri.queryParameters['username'] == username,
+          _ScriptedResponse(
+            statusCode: HttpStatus.ok,
+            cookies: [Cookie('CASTGC', '')..maxAge = 0],
+            body: '{"isNeed":false}',
+          ),
+        )
+        ..expectPost(
+          HznuAuth.casServiceLoginUri,
+          _ScriptedResponse(
+            statusCode: HttpStatus.found,
+            headers: {
+              HttpHeaders.locationHeader:
+                  'https://jwxt.hznu.edu.cn/jwglxt/xtgl/login_sso.html;jsessionid=ABC?ticket=ST-999',
+            },
+            cookies: [Cookie('CASTGC', 'TGT-real-session')],
+          ),
+        );
+
+      final cookie = await HznuAuth.getSsoCookie(client, username, 'secret123');
+      expect(cookie, isNotNull);
+      expect(cookie!.name, 'CASTGC');
+      expect(cookie.value, 'TGT-real-session');
+
+      // 验证 POST 请求头干净（单 UA、显式 Content-Length、无空 CASTGC）
+      final postReq = client.requests.last;
+      expect(postReq.headers[HttpHeaders.userAgentHeader], hasLength(1));
+      expect(postReq.contentLength, postReq.body.length);
+      expect(postReq.cookies.map((c) => c.name), isNot(contains('CASTGC')));
+      expect(postReq.cookies.map((c) => c.name),
+          containsAll(['route', 'JSESSIONID']));
+
+      // 验证初始 ticket 可一次性取出消费，第二次取为空
+      final ticketUri = HznuAuth.takeInitialTicketUrl(cookie);
+      expect(ticketUri.toString(), contains('ticket=ST-999'));
+      expect(HznuAuth.takeInitialTicketUrl(cookie), isNull);
+    });
+
+    test('页面需要加密但无法提取 salt 时报错而不是静默发明文', () async {
+      const username = '2024211409999';
+      await HznuAuth.clearCachedSsoCookie(username);
+
+      final client = _ScriptedHttpClient()
+        ..expectGet(
+          HznuAuth.casServiceLoginUri,
+          _ScriptedResponse(
+            statusCode: HttpStatus.ok,
+            cookies: [Cookie('JSESSIONID', 'sess-2')],
+            body: '''
+              <script src="/authserver/encrypt.js"></script>
+              <form id="pwdFromId"><input name="execution" value="e1s1" /></form>
+            ''',
+          ),
+        );
+
+      await expectLater(
+        () => HznuAuth.getSsoCookie(client, username, 'secret123'),
+        throwsA(isA<LoginException>().having(
+          (e) => e.toString(),
+          'message',
+          contains('密码加密盐值'),
+        )),
+      );
+    });
+  });
+
+  group('HznuJwxt & 正方教务模型解析', () {
+    test('学年与学期参数规范为正方 xnm/xqm 格式', () {
+      expect(HznuJwxt.normalizeAcademicYear('2024-2025'), '2024');
+      expect(HznuJwxt.normalizeAcademicYear('2025'), '2025');
+      expect(HznuJwxt.normalizeTermCode('1|秋'), '3');
+      expect(HznuJwxt.normalizeTermCode('1|秋冬'), '3');
+      expect(HznuJwxt.normalizeTermCode('2|春'), '12');
+      expect(HznuJwxt.normalizeTermCode('2|春夏'), '12');
+      expect(HznuJwxt.normalizeTermCode('3'), '3');
+      expect(HznuJwxt.normalizeTermCode('12'), '12');
+    });
+
+    test('检测到校外 aTrust 零信任网关时给出明确提示', () async {
+      final client = _ScriptedHttpClient()
+        ..expectGet(
+          Uri.parse(
+              'https://jwxt.hznu.edu.cn/jwglxt/xtgl/login_sso.html?ticket=ST-1'),
+          _ScriptedResponse(
+            statusCode: HttpStatus.found,
+            headers: {
+              HttpHeaders.locationHeader:
+                  'https://atrust.hznu.edu.cn:443/controller/v1/public/verify?t=abc',
+            },
+          ),
+        );
+
+      final jwxt = HznuJwxt();
+      final ticketCookie = Cookie(
+        'hznu_ticket',
+        'https://jwxt.hznu.edu.cn/jwglxt/xtgl/login_sso.html?ticket=ST-1',
+      );
+      await expectLater(
+        () => jwxt.login(client, ticketCookie),
+        throwsA(isA<ExceptionWithMessage>().having(
+          (e) => e.toString(),
+          'message',
+          contains('aTrust'),
+        )),
+      );
+    });
+
+    test('UgrsSpider.parseEnrollmentYear 正确解析杭师大 4 位年份学号', () {
+      final now = DateTime(2026, 12, 14);
+      expect(UgrsSpider.parseEnrollmentYear('2024211401017', now), 2024);
+      expect(UgrsSpider.parseEnrollmentYear('2023210000001', now), 2023);
+      expect(UgrsSpider.parseEnrollmentYear('3240101234', now), 2024);
+    });
+
+    test('Session.fromZhengfang 正确解析正方 kbList 课表字段', () {
+      final session = Session.fromZhengfang({
+        'kcmc': '高等数学(上)',
+        'xm': '张老师',
+        'cdmc': '恕园7-201',
+        'xqj': '3',
+        'jcs': '1-2',
+        'zcd': '1-16周(单)',
+        'jxb_id': 'JXB001',
+      });
+      expect(session.name, '高等数学（上）');
+      expect(session.teacher, '张老师');
+      expect(session.location, '恕园7-201');
+      expect(session.dayOfWeek, 3);
+      expect(session.time, [1, 2]);
+      expect(session.oddWeek, isTrue);
+      expect(session.evenWeek, isFalse);
+      expect(session.firstHalf, isTrue);
+      expect(session.secondHalf, isTrue);
+      expect(session.confirmed, isTrue);
+    });
+
+    test('Grade.fromZhengfang 与 ExamDto.fromZhengfang 正确合成学期 ID', () {
+      final grade = Grade.fromZhengfang({
+        'xnm': '2024',
+        'xqm': '3',
+        'kch': 'MATH101',
+        'jxb_id': '01',
+        'kcmc': '高等数学',
+        'xf': '4.0',
+        'cj': '92',
+        'jd': '4.2',
+        'kcxzmc': '专业必修课',
+      });
+      expect(grade.semesterId, '2024-2025-1');
+      expect(grade.hundredPoint, 92);
+      expect(grade.major, isTrue);
+
+      final examDto = ExamDto.fromZhengfang({
+        'xnm': '2024',
+        'xqm': '12',
+        'kch': 'CS201',
+        'jxb_id': '02',
+        'kcmc': '数据结构',
+        'xf': '3.5',
+        'kssj': '2025-06-20(08:30-10:30)',
+        'cdmc': '勤园12-302',
+        'zwh': '18',
+      });
+      expect(examDto.semesterId, '2024-2025-2');
+      expect(examDto.exams, hasLength(1));
+      expect(examDto.exams.single.location, '勤园12-302');
+      expect(examDto.exams.single.seat, '18');
+    });
+  });
+}
+
+typedef _UriMatcher = bool Function(Uri uri);
+
+class _ExpectedExchange {
+  final String method;
+  final _UriMatcher matcher;
+  final String description;
+  final HttpClientResponse response;
+
+  _ExpectedExchange(
+      this.method, this.matcher, this.description, this.response);
+}
+
+class _ScriptedHttpClient implements HttpClient {
+  final Queue<_ExpectedExchange> _pending = Queue<_ExpectedExchange>();
+  final List<_ScriptedRequest> requests = <_ScriptedRequest>[];
+
+  void expectGet(Uri uri, HttpClientResponse response) {
+    _pending.add(_ExpectedExchange('GET', (u) => u == uri, 'GET $uri', response));
+  }
+
+  void expectGetMatching(_UriMatcher matcher, HttpClientResponse response) {
+    _pending.add(_ExpectedExchange('GET', matcher, 'GET <matched>', response));
+  }
+
+  void expectPost(Uri uri, HttpClientResponse response) {
+    _pending
+        .add(_ExpectedExchange('POST', (u) => u == uri, 'POST $uri', response));
+  }
+
+  Future<HttpClientRequest> _open(String method, Uri uri) async {
+    if (_pending.isEmpty) {
+      throw StateError('Unexpected HTTP request: $method $uri');
+    }
+    final expected = _pending.removeFirst();
+    if (expected.method != method || !expected.matcher(uri)) {
+      throw StateError(
+        'Unexpected HTTP request: $method $uri; expected ${expected.description}',
+      );
+    }
+    final req = _ScriptedRequest(method, uri, expected.response);
+    requests.add(req);
+    return req;
+  }
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) => _open('GET', url);
+
+  @override
+  Future<HttpClientRequest> postUrl(Uri url) => _open('POST', url);
+
+  @override
+  void close({bool force = false}) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      throw UnsupportedError('Unexpected HttpClient call: $invocation');
+}
+
+class _ScriptedRequest implements HttpClientRequest {
+  @override
+  final String method;
+  @override
+  final Uri uri;
+  final HttpClientResponse _response;
+  @override
+  final List<Cookie> cookies = <Cookie>[];
+  @override
+  final _TestHttpHeaders headers = _TestHttpHeaders();
+  final List<int> body = <int>[];
+
+  bool _followRedirects = true;
+  int _contentLength = -1;
+
+  _ScriptedRequest(this.method, this.uri, this._response);
+
+  @override
+  bool get followRedirects => _followRedirects;
+
+  @override
+  set followRedirects(bool value) => _followRedirects = value;
+
+  @override
+  int get contentLength => _contentLength;
+
+  @override
+  set contentLength(int value) => _contentLength = value;
+
+  @override
+  void add(List<int> data) => body.addAll(data);
+
+  @override
+  Future<HttpClientResponse> close() async => _response;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      throw UnsupportedError('Unexpected HttpClientRequest call: $invocation');
+}
+
+class _ScriptedResponse extends StreamView<List<int>>
+    implements HttpClientResponse {
+  @override
+  final int statusCode;
+  @override
+  final HttpHeaders headers;
+  @override
+  final List<Cookie> cookies;
+  final int _bodyLength;
+
+  _ScriptedResponse({
+    required this.statusCode,
+    Map<String, String> headers = const {},
+    List<Cookie> cookies = const [],
+    String body = '',
+  })  : headers = _TestHttpHeaders(headers),
+        cookies = List<Cookie>.from(cookies),
+        _bodyLength = utf8.encode(body).length,
+        super(Stream<List<int>>.fromIterable([utf8.encode(body)]));
+
+  @override
+  int get contentLength => _bodyLength;
+
+  @override
+  bool get isRedirect =>
+      statusCode == HttpStatus.movedPermanently ||
+      statusCode == HttpStatus.found ||
+      statusCode == HttpStatus.seeOther ||
+      statusCode == HttpStatus.temporaryRedirect ||
+      statusCode == HttpStatus.permanentRedirect;
+
+  @override
+  HttpClientResponseCompressionState get compressionState =>
+      HttpClientResponseCompressionState.notCompressed;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      throw UnsupportedError('Unexpected HttpClientResponse call: $invocation');
+}
+
+class _TestHttpHeaders implements HttpHeaders {
+  final Map<String, List<String>> _values = <String, List<String>>{};
+  ContentType? _contentType;
+
+  _TestHttpHeaders([Map<String, String> initial = const {}]) {
+    for (final entry in initial.entries) {
+      set(entry.key, entry.value);
+    }
+  }
+
+  @override
+  ContentType? get contentType => _contentType;
+
+  @override
+  set contentType(ContentType? value) {
+    _contentType = value;
+    if (value == null) {
+      _values.remove(HttpHeaders.contentTypeHeader);
+    } else {
+      _values[HttpHeaders.contentTypeHeader] = <String>[value.toString()];
+    }
+  }
+
+  @override
+  List<String>? operator [](String name) {
+    final values = _values[name.toLowerCase()];
+    return values == null ? null : List<String>.from(values);
+  }
+
+  @override
+  String? value(String name) {
+    final values = _values[name.toLowerCase()];
+    if (values == null || values.isEmpty) return null;
+    if (values.length > 1) {
+      throw HttpException('More than one value for header $name');
+    }
+    return values.single;
+  }
+
+  @override
+  void add(String name, Object value, {bool preserveHeaderCase = false}) {
+    final key = name.toLowerCase();
+    final additions = value is Iterable
+        ? value.map((item) => item.toString())
+        : <String>[value.toString()];
+    _values.putIfAbsent(key, () => <String>[]).addAll(additions);
+    if (key == HttpHeaders.contentTypeHeader) {
+      _contentType = ContentType.parse(_values[key]!.last);
+    }
+  }
+
+  @override
+  void set(String name, Object value, {bool preserveHeaderCase = false}) {
+    final key = name.toLowerCase();
+    final values = value is Iterable
+        ? value.map((item) => item.toString()).toList()
+        : <String>[value.toString()];
+    _values[key] = values;
+    if (key == HttpHeaders.contentTypeHeader) {
+      _contentType = ContentType.parse(values.single);
+    }
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      throw UnsupportedError('Unexpected HttpHeaders call: $invocation');
+}

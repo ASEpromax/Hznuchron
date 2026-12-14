@@ -40,6 +40,37 @@ class ExamDto {
     return dto;
   }
 
+  /// 解析新版正方教务考试条目（兼容含 `xkkh` 的旧格式与正方 `xnm`/`xqm`/`kch`/`cdmc`/`zwh` 格式）
+  factory ExamDto.fromZhengfang(Map<String, dynamic> json) {
+    final existingXkkh = asString(json['xkkh']);
+    if (existingXkkh != null && existingXkkh.isNotEmpty) {
+      return ExamDto.fromZdbk(json);
+    }
+
+    final xnm = asString(json['xnm'])?.trim() ?? '';
+    final xqmRaw =
+        asString(json['xqm'])?.trim() ?? asString(json['xqmmc'])?.trim() ?? '';
+    final term = (xqmRaw == '12' || xqmRaw == '2') ? '2' : '1';
+    final yearStart = int.tryParse(xnm);
+    final semPrefix = yearStart != null
+        ? '($yearStart-${yearStart + 1}-$term)'
+        : '(2000-2001-$term)';
+    final courseCode = asString(json['kch'])?.trim() ??
+        asString(json['kch_id'])?.trim() ??
+        asString(json['jxb_id'])?.trim() ??
+        'UNKNOWN';
+    final classId = asString(json['jxb_id'])?.trim() ?? '0';
+
+    final dto = ExamDto.empty()
+      ..id = '$semPrefix-$courseCode-$classId'
+      ..name = (asString(json['kcmc']) ?? '未知课程')
+          .replaceAll('(', '（')
+          .replaceAll(')', '）')
+      ..credit = asDouble(json['xf']) ?? 0.0;
+    dto.exams = Exam.parseExamsFromZdbk(json, dto.id, dto.name);
+    return dto;
+  }
+
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,

@@ -129,6 +129,120 @@ class Session {
     return session;
   }
 
+  /// 解析新版正方教务（jwglxt `xskbcx_cxXsKb.html` `kbList`）课表条目，
+  /// 若检测到 ZDBK 风格的 `kcb` HTML 块则自动回退到 [Session.fromZdbk]。
+  factory Session.fromZhengfang(
+    Map<String, dynamic> json, {
+    String? requestedSeason,
+  }) {
+    final kcb = asString(json['kcb']);
+    if (kcb != null && kcb.contains('<br>')) {
+      return Session.fromZdbk(json, requestedSeason: requestedSeason);
+    }
+
+    final session = Session.empty()
+      ..id = asString(json['jxb_id']) ??
+          asString(json['kch_id']) ??
+          asString(json['kch'])
+      ..confirmed = true
+      ..dayOfWeek = asInt(json['xqj']) ?? 1
+      ..name = (asString(json['kcmc']) ?? '未知课程')
+          .replaceAll('(', '（')
+          .replaceAll(')', '）')
+      ..teacher = asString(json['xm']) ?? asString(json['jsxx']) ?? '未知教师'
+      ..credit = asDouble(json['xf'])
+      ..time = <int>[];
+
+    final loc = asString(json['cdmc'])?.trim();
+    session.location = (loc == null || loc.isEmpty) ? null : loc;
+
+    // 解析节次：支持 "1-2"、"3-5"、"1,2"、"6" 等正方 jcs/jcor 格式，兜底 djj/skcd
+    final jcsRaw =
+        asString(json['jcs']) ?? asString(json['jcor']) ?? asString(json['jc']);
+    if (jcsRaw != null && jcsRaw.trim().isNotEmpty) {
+      final rangeMatch = RegExp(r'(\d+)\s*[-–—~～]\s*(\d+)').firstMatch(jcsRaw);
+      if (rangeMatch != null) {
+        final start = int.parse(rangeMatch.group(1)!);
+        final end = int.parse(rangeMatch.group(2)!);
+        if (start > 0 && end >= start) {
+          session.time =
+              List<int>.generate(end - start + 1, (index) => start + index);
+        }
+      } else {
+        session.time = RegExp(r'\d+')
+            .allMatches(jcsRaw)
+            .map((m) => int.parse(m.group(0)!))
+            .where((n) => n > 0)
+            .toList();
+      }
+    }
+    if (session.time.isEmpty) {
+      final initial = asInt(json['djj']);
+      final duration = asInt(json['skcd']);
+      if (initial != null && duration != null && duration > 0) {
+        session.time =
+            List<int>.generate(duration, (index) => initial + index);
+      }
+    }
+    if (session.time.isEmpty) {
+      throw const FormatException('正方课表条目缺少有效节次');
+    }
+
+    // 解析周次 zcd（如 "1-16周"、"1-15周(单)"、"2-16周(双)"、"1-8周,10-16周"）
+    final zcd = asString(json['zcd'])?.trim() ?? '';
+    if (zcd.contains('单') && !zcd.contains('双')) {
+      session.oddWeek = true;
+      session.evenWeek = false;
+    } else if (zcd.contains('双') && !zcd.contains('单')) {
+      session.oddWeek = false;
+      session.evenWeek = true;
+    } else {
+      session.oddWeek = true;
+      session.evenWeek = true;
+    }
+
+    final weeks = <int>{};
+    for (final part in zcd.split(RegExp(r'[,，、]'))) {
+      final rangeMatch = RegExp(r'(\d+)\s*[-–—~～]\s*(\d+)').firstMatch(part);
+      if (rangeMatch != null) {
+        final start = int.parse(rangeMatch.group(1)!);
+        final end = int.parse(rangeMatch.group(2)!);
+        final onlyOdd = part.contains('单') && !part.contains('双');
+        final onlyEven = part.contains('双') && !part.contains('单');
+        for (var w = start; w <= end; w++) {
+          if (onlyOdd && w.isEven) continue;
+          if (onlyEven && w.isOdd) continue;
+          weeks.add(w);
+        }
+      } else {
+        final single = RegExp(r'(\d+)').firstMatch(part);
+        if (single != null) {
+          weeks.add(int.parse(single.group(1)!));
+        }
+      }
+    }
+
+    if (weeks.isNotEmpty) {
+      session.firstHalf = weeks.any((w) => w <= 8);
+      session.secondHalf = weeks.any((w) => w >= 9);
+      if (!session.firstHalf && !session.secondHalf) {
+        session.firstHalf = true;
+        session.secondHalf = true;
+      }
+    } else {
+      final fromRequest = _halfFlagsFrom(requestedSeason);
+      if (fromRequest.first || fromRequest.second) {
+        session.firstHalf = fromRequest.first;
+        session.secondHalf = fromRequest.second;
+      } else {
+        session.firstHalf = true;
+        session.secondHalf = true;
+      }
+    }
+
+    return session;
+  }
+
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,

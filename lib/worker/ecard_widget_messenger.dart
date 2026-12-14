@@ -4,9 +4,6 @@ import 'package:celechron/utils/platform_features.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
-import 'package:celechron/http/zjuServices/zjuam.dart';
-import 'package:celechron/http/zjuServices/ecard.dart';
-
 import '../utils/utils.dart';
 
 class ECardWidgetMessenger {
@@ -35,35 +32,7 @@ class ECardWidgetMessenger {
       }
     }
 
-    var httpClient = HttpClient();
-    httpClient.userAgent =
-        "E-CampusZJU/2.3.20 (iPhone; iOS 17.5.1; Scale/3.00)";
-
-    try {
-      var iPlanetDirectoryPro =
-          await ZjuAm.getSsoCookie(httpClient, username, password)
-              .catchError((e) => null);
-      var synjonesAuth =
-          await ECard.getSynjonesAuth(httpClient, iPlanetDirectoryPro);
-      var eCardAccount = await ECard.getAccount(httpClient, synjonesAuth);
-      await secureStorage.write(
-          key: 'synjonesAuth',
-          value: synjonesAuth,
-          iOptions: secureStorageIOSOptions);
-      await secureStorage.write(
-          key: 'eCardAccount',
-          value: eCardAccount,
-          iOptions: secureStorageIOSOptions);
-
-      if (PlatformFeatures.hasWidgetSupport) {
-        const platform = MethodChannel('top.celechron.celechron/ecardWidget');
-        await platform.invokeMethod('update');
-      }
-    } catch (e) {
-      return;
-    } finally {
-      httpClient.close(force: true);
-    }
+    // 杭师大版暂不对接浙大校园卡小组件，避免将杭师大统一认证凭据发送到 ZjuAm。
   }
 
   static Future<void> logout() async {
