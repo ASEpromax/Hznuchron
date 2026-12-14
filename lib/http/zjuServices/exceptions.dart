@@ -172,7 +172,7 @@ String redactSensitive(String value) {
     (match) => '${match.group(1)}=<已隐藏>',
   );
   result = result.replaceAllMapped(
-    RegExp(r'https?://[^\s]+'),
+    RegExp(r'''https?://[^\s<>()"'，。；：、！？\u4e00-\u9fff]+'''),
     (match) {
       final uri = Uri.tryParse(match.group(0) ?? '');
       return uri == null ? '<已隐藏 URL>' : sanitizedRequestUri(uri);

@@ -495,6 +495,121 @@ void main() {
         'http://jwxt.hznu.edu.cn/sso/jznewsixlogin?ticket=ST-PWD-OK',
       );
     });
+
+    test('同响应 CASTGC+Max-Age=0 不误删有效票据，且 reAuth 页 302 跳回 login 时自动仅带 CASTGC 重试',
+        () async {
+      const username = '2024211406666';
+      await HznuAuth.clearCachedSsoCookie(username);
+      await HznuAuth.clearTrustCookies(username);
+
+      final reAuthUri = Uri.parse(
+        'https://authserver.hznu.edu.cn/authserver/reAuthCheck/reAuthLoginView.do'
+        '?service=http%3A%2F%2Fjwxt.hznu.edu.cn%2Fsso%2Fjznewsixlogin',
+      );
+      const reAuthPwdHtml = '''
+        <script>
+          var reAuthParams = {
+            service: "http://jwxt.hznu.edu.cn/sso/jznewsixlogin",
+            reAuthType: "2",
+            isMultifactor: "true",
+            isSleepAccount: "0",
+            pwdEncryptSalt: "RJdlBIsoL6W2kosa"
+          };
+        </script>
+      ''';
+
+      final client = _ScriptedHttpClient()
+        ..expectGet(
+          HznuAuth.casServiceLoginUri,
+          _ScriptedResponse(
+            statusCode: HttpStatus.ok,
+            cookies: [
+              Cookie('route', 'node-a'),
+              Cookie('JSESSIONID', 'stale-sess'),
+            ],
+            body: _samplePcHtml,
+          ),
+        )
+        ..expectGetMatching(
+          (uri) => uri.path == '/authserver/checkNeedCaptcha.htl',
+          _ScriptedResponse(statusCode: HttpStatus.ok, body: '{"isNeed":false}'),
+        )
+        ..expectPost(
+          HznuAuth.casServiceLoginUri,
+          _ScriptedResponse(
+            statusCode: HttpStatus.found,
+            headers: {HttpHeaders.locationHeader: reAuthUri.toString()},
+            cookies: [
+              Cookie('CASTGC', 'TGT-kept'),
+              Cookie('CASTGC', '')..maxAge = 0,
+            ],
+          ),
+        )
+        // 首次携旧 JSESSIONID 请求 reAuthLoginView.do 被服务端 302 踢回 /authserver/login
+        ..expectGet(
+          reAuthUri,
+          _ScriptedResponse(
+            statusCode: HttpStatus.found,
+            headers: {
+              HttpHeaders.locationHeader:
+                  'https://authserver.hznu.edu.cn/authserver/login',
+            },
+            cookies: [Cookie('CASTGC', '')..maxAge = 0],
+          ),
+        )
+        // 自动仅携保留的 CASTGC 重试拉取 reAuthLoginView.do，成功返回 200 HTML
+        ..expectGet(
+          reAuthUri,
+          _ScriptedResponse(
+            statusCode: HttpStatus.ok,
+            cookies: [Cookie('JSESSIONID', 'fresh-reauth-sess')],
+            body: reAuthPwdHtml,
+          ),
+        )
+        ..expectPost(
+          Uri.parse(
+            'https://authserver.hznu.edu.cn/authserver/reAuthCheck/reAuthSubmit.do',
+          ),
+          _ScriptedResponse(
+            statusCode: HttpStatus.ok,
+            body: '{"code":"reAuth_success"}',
+          ),
+        )
+        ..expectGet(
+          HznuAuth.casServiceLoginUri,
+          _ScriptedResponse(
+            statusCode: HttpStatus.found,
+            headers: {
+              HttpHeaders.locationHeader:
+                  'http://jwxt.hznu.edu.cn/sso/jznewsixlogin?ticket=ST-RETRY-OK',
+            },
+          ),
+        );
+
+      final cookie = await HznuAuth.getSsoCookie(client, username, 'secret123');
+      expect(cookie?.value, 'TGT-kept');
+      expect(
+        HznuAuth.takeInitialTicketUrl(cookie!).toString(),
+        'http://jwxt.hznu.edu.cn/sso/jznewsixlogin?ticket=ST-RETRY-OK',
+      );
+
+      final reAuthGets = client.requests
+          .where((r) => r.method == 'GET' && r.uri == reAuthUri)
+          .toList();
+      expect(reAuthGets, hasLength(2));
+      expect(
+        reAuthGets[0].cookies.any((c) => c.name == 'CASTGC' && c.value == 'TGT-kept'),
+        isTrue,
+      );
+      expect(reAuthGets[1].cookies.map((c) => c.name).toList(), ['CASTGC']);
+
+      final redacted = redactSensitive(
+        '二次安全验证页发生了意外跳转 (https://authserver.hznu.edu.cn/authserver/login?ticket=secret)，请重新登录。',
+      );
+      expect(redacted, isNot(contains('secret')));
+      expect(redacted, contains(')，请重新登录。'));
+      expect(redacted, isNot(contains('%EF%BC%8C')));
+    });
   });
 
   group('HznuJwxt & 正方教务模型解析', () {

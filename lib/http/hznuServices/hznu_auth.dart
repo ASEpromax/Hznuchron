@@ -200,17 +200,27 @@ class HznuAuth {
     return true;
   }
 
-  /// 将响应头中的 Set-Cookie 安全合并到会话 Cookie 容器（自动清理 Max-Age=0 / 空值删除项）
+  /// 将响应头中的 Set-Cookie 安全合并到会话 Cookie 容器（自动清理 Max-Age=0 / 空值删除项）。
+  /// 同一份响应中若同时下发了某 Cookie 的有效值与另一路径的 Max-Age=0 删除项，
+  /// 必须保留该响应中的有效 Cookie，避免误删刚签发的 CASTGC。
   static void _mergeCookies(
       Map<String, Cookie> jar, Iterable<Cookie> incoming) {
     final now = DateTime.now();
+    final activeInBatch = <String, Cookie>{};
+    final deletedInBatch = <String>{};
     for (final c in incoming) {
       if (isActiveCookie(c, now: now)) {
-        jar[c.name] = Cookie(c.name, c.value);
+        activeInBatch[c.name] = Cookie(c.name, c.value);
       } else {
-        jar.remove(c.name);
+        deletedInBatch.add(c.name);
       }
     }
+    for (final name in deletedInBatch) {
+      if (!activeInBatch.containsKey(name)) {
+        jar.remove(name);
+      }
+    }
+    jar.addAll(activeInBatch);
   }
 
   /// 从 HTML 中定位账号密码登录表单区块（避免误提取二维码/FIDO 表单的隐藏字段）
@@ -844,22 +854,66 @@ class HznuAuth {
     required Uri refererUri,
   }) async {
     // 1. 拉取 reAuthLoginView.do 页面，解析 reAuthParams 与可用验证方式
-    final viewReq = await httpClient.getUrl(reAuthUri).timeout(
-          const Duration(seconds: 8),
-          onTimeout: () => throw requestTimeout('加载二次安全验证页超时'),
-        );
-    viewReq.followRedirects = false;
-    viewReq.headers
-      ..set(HttpHeaders.userAgentHeader, desktopUserAgent)
-      ..set(HttpHeaders.refererHeader, refererUri.toString());
-    viewReq.cookies.addAll(sessionCookies.values);
+    final preservedCastgc = sessionCookies['CASTGC'] != null &&
+            isActiveCookie(sessionCookies['CASTGC']!)
+        ? Cookie('CASTGC', sessionCookies['CASTGC']!.value)
+        : null;
+    final hadExtraCookies = sessionCookies.keys.any((k) => k != 'CASTGC');
 
-    final viewResp = await viewReq.close().timeout(
-          const Duration(seconds: 8),
-          onTimeout: () => throw requestTimeout('二次安全验证页响应超时'),
-        );
-    _mergeCookies(sessionCookies, viewResp.cookies);
-    final viewLoc = viewResp.headers.value(HttpHeaders.locationHeader);
+    Future<({int statusCode, String? location, String body})> fetchReAuthView({
+      required bool castgcOnly,
+    }) async {
+      final req = await httpClient.getUrl(reAuthUri).timeout(
+            const Duration(seconds: 8),
+            onTimeout: () => throw requestTimeout('加载二次安全验证页超时'),
+          );
+      req.followRedirects = false;
+      req.headers.set(HttpHeaders.userAgentHeader, desktopUserAgent);
+      if (!castgcOnly) {
+        req.headers.set(HttpHeaders.refererHeader, refererUri.toString());
+        req.cookies.addAll(sessionCookies.values);
+      } else if (preservedCastgc != null) {
+        req.cookies.add(Cookie(preservedCastgc.name, preservedCastgc.value));
+      }
+      final sentCookieNames = req.cookies.map((c) => c.name).join(',');
+
+      final resp = await req.close().timeout(
+            const Duration(seconds: 8),
+            onTimeout: () => throw requestTimeout('二次安全验证页响应超时'),
+          );
+      final now = DateTime.now();
+      final respCookieDiag = resp.cookies
+          .map((c) => '${c.name}(${isActiveCookie(c, now: now) ? "ok" : "del"})')
+          .join(',');
+      if (castgcOnly) {
+        sessionCookies.clear();
+        if (preservedCastgc != null) {
+          sessionCookies['CASTGC'] =
+              Cookie(preservedCastgc.name, preservedCastgc.value);
+        }
+      }
+      _mergeCookies(sessionCookies, resp.cookies);
+      final loc = resp.headers.value(HttpHeaders.locationHeader);
+
+      DiagnosticLogService.instance.record(
+        module: 'HznuAuth',
+        operation: 'reAuthViewRaw',
+        requestUri: reAuthUri,
+        statusCode: resp.statusCode,
+        location: loc,
+        message: 'castgcOnly=$castgcOnly, sent=$sentCookieNames, '
+            'respCookies=$respCookieDiag, jar=${sessionCookies.keys.join(",")}',
+      );
+
+      if (isHttpRedirectStatus(resp.statusCode) &&
+          loc != null &&
+          loc.isNotEmpty) {
+        await resp.drain<void>();
+        return (statusCode: resp.statusCode, location: loc, body: '');
+      }
+      final body = await readResponseBody(resp, context: '二次安全验证页');
+      return (statusCode: resp.statusCode, location: loc, body: body);
+    }
 
     Future<Cookie> finalizeAfterReAuth(
       Uri? directTicketUri,
@@ -942,23 +996,78 @@ class HznuAuth {
       throw LoginException('二次安全验证后未能取得统一认证会话，请重新登录。');
     }
 
-    if (isHttpRedirectStatus(viewResp.statusCode) &&
-        viewLoc != null &&
-        viewLoc.isNotEmpty) {
-      await viewResp.drain<void>();
-      final resolved = reAuthUri.resolve(viewLoc);
+    var viewResult = await fetchReAuthView(castgcOnly: false);
+
+    if (isHttpRedirectStatus(viewResult.statusCode) &&
+        viewResult.location != null &&
+        viewResult.location!.isNotEmpty) {
+      final resolved = reAuthUri.resolve(viewResult.location!);
       if (isExternalTicketRedirect(resolved)) {
         return await finalizeAfterReAuth(
           resolved,
           '$jwxtBaseUrl$jwxtSsoPath',
         );
       }
-      throw LoginException(
-        '二次安全验证页发生了意外跳转 (${sanitizedRequestUri(resolved)})，请重新登录。',
-      );
+
+      // 若 reAuthLoginView.do 跳回 /authserver/login 且 CASTGC 仍有效，先试探是否已免二次验证可直接换票
+      final activeCastgc = sessionCookies['CASTGC'];
+      if (resolved.host.toLowerCase() == 'authserver.hznu.edu.cn' &&
+          resolved.path.toLowerCase().contains('/authserver/login') &&
+          activeCastgc != null &&
+          isActiveCookie(activeCastgc)) {
+        final probeReq = await httpClient.getUrl(resolved).timeout(
+              const Duration(seconds: 8),
+              onTimeout: () => throw requestTimeout('二次验证跳转探测超时'),
+            );
+        probeReq.followRedirects = false;
+        probeReq.headers.set(HttpHeaders.userAgentHeader, desktopUserAgent);
+        probeReq.cookies.addAll(sessionCookies.values);
+        final probeResp = await probeReq.close().timeout(
+              const Duration(seconds: 8),
+              onTimeout: () => throw requestTimeout('二次验证跳转探测响应超时'),
+            );
+        _mergeCookies(sessionCookies, probeResp.cookies);
+        final probeLoc = probeResp.headers.value(HttpHeaders.locationHeader);
+        await probeResp.drain<void>();
+        if (isHttpRedirectStatus(probeResp.statusCode) &&
+            probeLoc != null &&
+            probeLoc.isNotEmpty) {
+          final nextUri = resolved.resolve(probeLoc);
+          if (isExternalTicketRedirect(nextUri)) {
+            return await finalizeAfterReAuth(
+              nextUri,
+              '$jwxtBaseUrl$jwxtSsoPath',
+            );
+          }
+        }
+      }
+
+      // 若携带登录前旧 JSESSIONID/route 导致 reAuth 页跳回 /authserver/login，
+      // 仅携刚签发的 CASTGC 重试一次以拉取干净的二次验证页（实测可直出 200 HTML）。
+      if (preservedCastgc != null && hadExtraCookies) {
+        viewResult = await fetchReAuthView(castgcOnly: true);
+        if (isHttpRedirectStatus(viewResult.statusCode) &&
+            viewResult.location != null &&
+            viewResult.location!.isNotEmpty) {
+          final retryResolved = reAuthUri.resolve(viewResult.location!);
+          if (isExternalTicketRedirect(retryResolved)) {
+            return await finalizeAfterReAuth(
+              retryResolved,
+              '$jwxtBaseUrl$jwxtSsoPath',
+            );
+          }
+          throw LoginException(
+            '二次安全验证页发生了意外跳转 (${sanitizedRequestUri(retryResolved)})，请重新登录。',
+          );
+        }
+      } else {
+        throw LoginException(
+          '二次安全验证页发生了意外跳转 (${sanitizedRequestUri(resolved)})，请重新登录。',
+        );
+      }
     }
 
-    final viewHtml = await readResponseBody(viewResp, context: '二次安全验证页');
+    final viewHtml = viewResult.body;
     final info = parseReAuthPage(
       viewHtml,
       reAuthUri,
@@ -971,7 +1080,7 @@ class HznuAuth {
       module: 'HznuAuth',
       operation: 'reAuthView',
       requestUri: reAuthUri,
-      statusCode: viewResp.statusCode,
+      statusCode: viewResult.statusCode,
       message: 'reAuthType=${info.reAuthType}, '
           'isMultifactor=${info.isMultifactor}, '
           'ipAnomaly=${info.ipAnomaly}, '
@@ -1511,6 +1620,13 @@ class HznuAuth {
           }
         }
         _mergeCookies(sessionCookies, postResp.cookies);
+        if (validCastgc != null) {
+          sessionCookies['CASTGC'] = validCastgc;
+        }
+        final postCookieDiag = postResp.cookies
+            .map(
+                (c) => '${c.name}(${isActiveCookie(c, now: now) ? "ok" : "del"})')
+            .join(',');
 
         final redirectUri = (isRedirectStatus &&
                 redirectLocation != null &&
@@ -1532,7 +1648,8 @@ class HznuAuth {
               'hasCastgc=${validCastgc != null}, '
               'isReAuthRedirect=$isReAuthRedirect, '
               'hasTicketRedirect=$hasTicketRedirect, '
-              'needCaptcha=${captchaState.isNeed || captchaCode != null}',
+              'needCaptcha=${captchaState.isNeed || captchaCode != null}, '
+              'postCookies=$postCookieDiag',
         );
 
         // A0. 若服务端下发 CASTGC 的同时跳转至二次安全验证（reAuthLoginView.do），必须先完成二次验证再换票

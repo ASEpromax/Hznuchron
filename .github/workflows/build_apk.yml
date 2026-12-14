@@ -72,14 +72,14 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.4.8
-          name: Hznuchron v1.4.8 (师大时间-支持杭师大统一认证二次安全验证与可信设备记忆)
+          tag_name: v1.4.9
+          name: Hznuchron v1.4.9 (师大时间-修复二次安全验证页被踢回登录页与CASTGC同响应误删)
           files: build/app/outputs/flutter-apk/*.apk
           body: |
-            ### 杭州师范大学专属《师大时间》（Hznuchron）v1.4.8 发布版
-            - 完整支持杭师大金智统一身份认证二次安全验证（`reAuthCheck/reAuthLoginView.do`），修复触发二次验证后未换取教务票据导致正方 V9.0 返回 HTTP 901 的问题
-            - 内置原生二次验证弹窗：支持手机短信动态码、邮箱验证码、企业微信/钉钉动态码与 OTP 令牌，支持验证方式切换、倒计时与「信任此设备（`skipTmpReAuth`）」
-            - 自动持久化认证中心下发的可信设备 Cookie，后续登录与后台刷新免重复验证；对于仅需密码二次确认或设备信任确认的场景支持无感自动完成
-            - 延续 v1.4.7 的教务内网 HTTP 80 / `/sso/jznewsixlogin` 单点登录、登录前网络环境探测与一键唤起 aTrust 客户端能力
+            ### 杭州师范大学专属《师大时间》（Hznuchron）v1.4.9 发布版
+            - 修复统一认证 `POST /authserver/login` 同响应下发有效 `CASTGC` 与旧路径 `CASTGC=; Max-Age=0` 时误删有效 `CASTGC` 导致 `reAuthLoginView.do` 跳回 `/authserver/login` 的问题
+            - 当携带登录前旧 `JSESSIONID/route` 请求 `reAuthLoginView.do` 触发 302 跳回 `/authserver/login` 时，自动识别免验证直出票据或改以干净 `CASTGC` 重试拉取二次验证页，并记录完整 Cookie 诊断日志
+            - 修复错误文案脱敏正则吞并 URL 后的中文标点（如 `)，请重新登录。` 被编码为 `%EF%BC%8C...`）的问题
+            - 延续 v1.4.8 原生二次安全验证弹窗（短信/邮箱/OTP + 信任此设备持久化）与 v1.4.7 教务内网 HTTP 80 / 登录前网络检测 / 一键唤起 aTrust
 
             点击下方 Assets 展开列表中的 `.apk` 即可直接下载安装。
