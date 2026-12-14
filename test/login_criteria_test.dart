@@ -14,18 +14,18 @@ void main() {
   });
 
   test('教务网失败（身份已过）→ 仍然算登录成功', () {
-    final r = <String?>[null, null, '无法登录教务网：连接被重置', null, null, null];
+    final r = <String?>[null, '无法登录杭师大教务网：连接被重置', null, null, null, null];
     expect(LoginCriteria.succeeded(r), isTrue);
     expect(LoginCriteria.issues(r).length, 1);
-    expect(LoginCriteria.degradedHint(r), contains('教务网'));
+    expect(LoginCriteria.degradedHint(r), contains('杭师大教务网'));
     expect(LoginCriteria.degradedHint(r), contains('已登录'));
   });
 
   test('多个子站失败 → 提示里逐个点名', () {
-    final r = <String?>[null, '无法登录学在浙大', '无法登录教务网', null, null, null];
+    final r = <String?>[null, '无法登录杭师大教务网', '无法登录教务备用服务', null, null, null];
     final hint = LoginCriteria.degradedHint(r);
-    expect(hint, contains('学在浙大'));
-    expect(hint, contains('教务网'));
+    expect(hint, contains('杭师大教务网'));
+    expect(hint, contains('教务备用服务'));
   });
 
   test('统一身份认证失败 → 登录失败（这才是真的登不进去）', () {
