@@ -163,7 +163,10 @@ class HznuJwxt {
     if (html.length > 4096) return null;
     final lower = html.toLowerCase();
     if (lower.contains('</form>') ||
-        (lower.contains('index_initmenu') && lower.contains('menu'))) {
+        lower.contains('<nav') ||
+        lower.contains('<iframe') ||
+        lower.contains('class="navbar') ||
+        lower.contains("class='navbar")) {
       return null;
     }
 

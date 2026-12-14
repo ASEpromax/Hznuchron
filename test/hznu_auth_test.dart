@@ -366,6 +366,9 @@ void main() {
         HznuJwxt.extractClientRedirect(jsShim),
         '/jwglxt/xtgl/index_initMenu.html',
       );
+      const realMenuHtml =
+          '<html><body><nav class="navbar">菜单</nav><script>var u="/jwglxt/xtgl/index_initMenu.html";</script></body></html>';
+      expect(HznuJwxt.extractClientRedirect(realMenuHtml), isNull);
     });
 
     test('HznuNetworkProbe 精准区分校内直连与校外 aTrust 两跳重定向', () async {
