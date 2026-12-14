@@ -110,8 +110,9 @@ class UgrsSpider implements Spider {
   // 初始化或重置 HttpClient
   HttpClient _createHttpClient() {
     final client = HttpClient();
-    // TCP/TLS 建连快速失败；已建立连接仍由各接口的总超时兜底。
-    client.connectionTimeout = const Duration(seconds: 5);
+    // TCP/TLS 建连适度放宽至 8 秒，兼容校园网 aTrust/VPN 隧道建连延迟；
+    // 已建立连接仍由各接口的总超时兜底。
+    client.connectionTimeout = const Duration(seconds: 8);
     client.userAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/110.0.0.0 Safari/537.36 Edg/110.0.1587.63";
     // 强制不保存 Cookies，完全由 Zdbk 手动管理，避免冲突
@@ -301,9 +302,13 @@ class UgrsSpider implements Spider {
         attempts++;
         String errStr = error.toString().toLowerCase(); // 转小写方便匹配
 
+        final isAtrustError = error is AtrustGatewayException ||
+            errStr.contains('atrust') ||
+            errStr.contains('校外网络');
         final alreadyRelogged =
             errStr.contains("执行过重新登录：是") || errStr.contains("手动重新登录");
-        final authenticationError = !alreadyRelogged &&
+        final authenticationError = !isAtrustError &&
+            !alreadyRelogged &&
             (error is AuthenticationExpiredException ||
                 error is SessionExpiredException ||
                 errStr.contains("未登录") ||
@@ -312,12 +317,13 @@ class UgrsSpider implements Spider {
                 errStr.contains("token 已过期") ||
                 errStr.contains("iplanetdirectorypro无效") ||
                 errStr.contains("wisportalid无效"));
-        final transientError = errStr.contains("connection closed") ||
-            errStr.contains("timeout") ||
-            errStr.contains("超时") ||
-            errStr.contains("httpexception") ||
-            errStr.contains("网络错误") ||
-            errStr.contains("socketexception");
+        final transientError = !isAtrustError &&
+            (errStr.contains("connection closed") ||
+                errStr.contains("timeout") ||
+                errStr.contains("超时") ||
+                errStr.contains("httpexception") ||
+                errStr.contains("网络错误") ||
+                errStr.contains("socketexception"));
         if (attempts <= maxRetries && authenticationError) {
           // generation 防止多个失败请求同时启动重复的整套登录流程。
           if (_loginGeneration == requestLoginGeneration) {
@@ -396,7 +402,9 @@ class UgrsSpider implements Spider {
     var loginErrorMessages = <String?>[null, null, null];
     var majorCourseIds = <String>{};
 
-    if (DateTime.now().difference(_lastUpdateTime).inMinutes > 15) {
+    if (DateTime.now().difference(_lastUpdateTime).inMinutes > 15 ||
+        !_zdbk.isLoggedIn ||
+        _zdbk.isBlockedByAtrust) {
       loginErrorMessages = await login();
     }
 

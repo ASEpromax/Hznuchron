@@ -1,4 +1,6 @@
 // Official packages
+import 'dart:async';
+import 'package:celechron/http/hznuServices/hznu_network_probe.dart';
 import 'package:celechron/page/scholar/todo/todo_card.dart';
 import 'package:celechron/http/zjuServices/exceptions.dart';
 import 'package:celechron/utils/platform_features.dart';
@@ -46,6 +48,8 @@ Future<void> showRefreshResultDialog(
     return line.length <= 100 ? line : '${line.substring(0, 100)}…';
   }).toList();
 
+  final needsAtrust = HznuNetworkProbe.hasAtrustMessage(messages);
+
   await showCupertinoDialog<void>(
     context: context,
     builder: (dialogContext) => CupertinoAlertDialog(
@@ -54,6 +58,15 @@ Future<void> showRefreshResultDialog(
       ),
       content: Text(summaryLines.join('\n')),
       actions: [
+        if (needsAtrust)
+          CupertinoDialogAction(
+            isDefaultAction: true,
+            child: const Text('打开 aTrust'),
+            onPressed: () {
+              Navigator.of(dialogContext).pop();
+              unawaited(HznuNetworkProbe.launchAtrust());
+            },
+          ),
         if (messages.isNotEmpty)
           CupertinoDialogAction(
             child: const Text('查看详情'),
@@ -73,6 +86,15 @@ Future<void> showRefreshResultDialog(
                     ),
                   ),
                   actions: [
+                    if (needsAtrust)
+                      CupertinoDialogAction(
+                        isDefaultAction: true,
+                        child: const Text('打开 aTrust'),
+                        onPressed: () {
+                          Navigator.of(detailContext).pop();
+                          unawaited(HznuNetworkProbe.launchAtrust());
+                        },
+                      ),
                     CupertinoDialogAction(
                       child: const Text('确定'),
                       onPressed: () => Navigator.of(detailContext).pop(),

@@ -42,11 +42,11 @@ class HznuAuth {
   static final Map<_HznuLoginKey, _ActiveHznuSsoCookie> _activeCookies = {};
   static final Map<String, Uri> _initialTicketUris = {};
 
-  /// 杭师大教务管理系统基地址（外网/网关默认走 HTTPS，内网自动跟随重定向）
-  static const String jwxtBaseUrl = 'https://jwxt.hznu.edu.cn';
+  /// 杭师大教务管理系统基地址（校内网与 aTrust 实测仅开放 HTTP 80 端口，443 端口超时）
+  static const String jwxtBaseUrl = 'http://jwxt.hznu.edu.cn';
 
-  /// 杭师大教务默认 SSO 回调路径
-  static const String jwxtSsoPath = '/jwglxt/xtgl/login_sso.html';
+  /// 杭师大教务正方 V9.0 统一身份认证真实回调路径（来源于「采用统一身份认证登录」入口）
+  static const String jwxtSsoPath = '/sso/jznewsixlogin';
 
   /// 杭师大统一身份认证基地址
   static const String casBaseUrl = 'https://authserver.hznu.edu.cn';
@@ -473,8 +473,11 @@ class HznuAuth {
 
   /// 执行认证握手
   static Future<Cookie?> _doLogin(
-      HttpClient httpClient, String rawUsername, String password) async {
+      HttpClient httpClient, String rawUsername, String rawPassword) async {
     final username = rawUsername.trim();
+    // 对齐杭师大官网 utils.js（requireInput / toastRequireInput）首尾去空白逻辑，
+    // 防止复制粘贴带入的尾随空格或换行被 AES 加密后导致服务端返回“用户名或密码有误”。
+    final password = rawPassword.trim();
     if (username.isEmpty || password.isEmpty) {
       throw LoginException('请输入学号和密码。');
     }
@@ -514,21 +517,24 @@ class HznuAuth {
       final body1 = await readResponseBody(resp1, context: '杭师大统一认证页');
 
       // 2. 提取表单隐藏字段（优先从 #pwdFromId 提取，属性顺序无关）
-      final execution = extractHiddenInputValue(body1, 'execution');
-      final salt = extractPwdEncryptSalt(body1);
-      final lt = extractHiddenInputValue(body1, 'lt') ?? '';
+      final initialExecution = extractHiddenInputValue(body1, 'execution');
+      var currentSalt = extractPwdEncryptSalt(body1);
+      var currentLt = extractHiddenInputValue(body1, 'lt') ?? '';
 
       DiagnosticLogService.instance.record(
         module: 'HznuAuth',
         operation: 'fetchLoginPage',
         requestUri: currentUri,
         statusCode: resp1.statusCode,
-        message: 'hasExecution=${execution != null}, '
-            'saltLen=${salt?.length ?? 0}, '
+        message: 'hasExecution=${initialExecution != null}, '
+            'saltLen=${currentSalt?.length ?? 0}, '
+            'pwdLen=${password.length}, '
+            'trimmedPwd=${password.length != rawPassword.length}, '
+            'hasNonAscii=${password.codeUnits.any((c) => c > 127)}, '
             'cookieNames=${sessionCookies.keys.join(",")}',
       );
 
-      if (execution == null || execution.isEmpty) {
+      if (initialExecution == null || initialExecution.isEmpty) {
         // 仅在存在真实有效的 CASTGC 时才认为已登录，绝不把 Max-Age=0 空 Cookie 误判为已登录
         final existingCastgc = sessionCookies['CASTGC'];
         if (existingCastgc != null && isActiveCookie(existingCastgc)) {
@@ -541,29 +547,17 @@ class HznuAuth {
         throw LoginException(
             '未能获取杭师大统一认证登录令牌 (HTTP ${resp1.statusCode})，请稍后重试。');
       }
+      var activeExecution = initialExecution;
 
-      // 3. 对密码执行 AES-128-CBC 动态加盐加密（严禁在页面要求加密时静默回退明文）
+      // 3. 检查账号激活状态与是否需要图形验证码
       final pageUsesEncryption = body1.contains('encrypt.js') ||
           body1.contains('encryptPassword') ||
           body1.contains('pwdEncryptSalt');
-      final String encryptedPassword;
-      if (salt != null && salt.isNotEmpty) {
-        encryptedPassword = encryptPassword(password, salt);
-      } else if (pageUsesEncryption) {
+      if ((currentSalt == null || currentSalt.isEmpty) && pageUsesEncryption) {
         throw LoginException('未能提取杭师大密码加密盐值（认证页模板可能已更新），请反馈诊断日志。');
-      } else {
-        encryptedPassword = password;
       }
 
-      // 4. 检查账号激活状态与是否需要图形验证码
-      String? captchaCode;
-      final captchaState = await _checkNeedCaptcha(
-          httpClient, username, sessionCookies, currentUri);
-      if (captchaState.isNeedActive) {
-        throw LoginException(
-            '您的杭师大统一身份认证账号尚未激活，请先在手机浏览器打开 authserver.hznu.edu.cn 完成账号激活后再登录。');
-      }
-      if (captchaState.isNeed) {
+      Future<String> promptCaptcha() async {
         if (GlobalStatus.isFirstScreenReq) {
           throw LoginException('触发了安全验证码保护，请在应用内手动重新登录并输入验证码。');
         }
@@ -572,140 +566,184 @@ class HznuAuth {
         }
         final initialBytes =
             await _fetchCaptcha(httpClient, sessionCookies, currentUri);
-        captchaCode = await ImageCodePortal.show(
+        final input = await ImageCodePortal.show(
           imageBytes: initialBytes,
           onRefresh: () async =>
               await _fetchCaptcha(httpClient, sessionCookies, currentUri),
         );
-        if (captchaCode == null || captchaCode.trim().isEmpty) {
+        if (input == null || input.trim().isEmpty) {
           throw LoginException('未填写验证码，登录已取消');
         }
+        return input.trim();
       }
 
-      // 5. 提交登录表单（与浏览器行为对齐：单 UA、显式 Content-Length、干净 Cookie、含 captcha 字段）
-      final postReq = await httpClient.postUrl(currentUri).timeout(
-            const Duration(seconds: 8),
-            onTimeout: () => throw requestTimeout('提交杭师大认证超时'),
-          );
-      postReq.followRedirects = false;
-      postReq.headers
-        ..contentType = ContentType(
-          'application',
-          'x-www-form-urlencoded',
-          charset: 'utf-8',
-        )
-        ..set(HttpHeaders.userAgentHeader, desktopUserAgent)
-        ..set(HttpHeaders.refererHeader, currentUri.toString())
-        ..set('Origin', casBaseUrl);
-      postReq.cookies.addAll(sessionCookies.values);
+      String? captchaCode;
+      final captchaState = await _checkNeedCaptcha(
+          httpClient, username, sessionCookies, currentUri);
+      if (captchaState.isNeedActive) {
+        throw LoginException(
+            '您的杭师大统一身份认证账号尚未激活，请先在手机浏览器打开 authserver.hznu.edu.cn 完成账号激活后再登录。');
+      }
+      if (captchaState.isNeed) {
+        captchaCode = await promptCaptcha();
+      }
 
-      final postData = <String, String>{
-        'username': username,
-        'password': encryptedPassword,
-        'captcha': captchaCode?.trim() ?? '',
-        '_eventId': 'submit',
-        'cllt': 'userNameLogin',
-        'dllt': 'generalLogin',
-        'execution': execution,
-        'lt': lt,
-      };
+      // 4. 提交登录表单（最多重试一次：用于处理双节点下 checkNeedCaptcha=false 但 POST 要求验证码的情况）
+      for (var attempt = 0; attempt < 2; attempt++) {
+        final String encryptedPassword =
+            (currentSalt != null && currentSalt.isNotEmpty)
+                ? encryptPassword(password, currentSalt)
+                : password;
 
-      final encodedBody = utf8.encode(_encodeFormData(postData));
-      postReq.contentLength = encodedBody.length;
-      postReq.add(encodedBody);
+        final postReq = await httpClient.postUrl(currentUri).timeout(
+              const Duration(seconds: 8),
+              onTimeout: () => throw requestTimeout('提交杭师大认证超时'),
+            );
+        postReq.followRedirects = false;
+        postReq.headers
+          ..contentType = ContentType(
+            'application',
+            'x-www-form-urlencoded',
+            charset: 'utf-8',
+          )
+          ..set(HttpHeaders.userAgentHeader, desktopUserAgent)
+          ..set(HttpHeaders.refererHeader, currentUri.toString())
+          ..set('Origin', casBaseUrl);
+        postReq.cookies.addAll(sessionCookies.values);
 
-      final postResp = await postReq.close().timeout(
-            const Duration(seconds: 8),
-            onTimeout: () => throw requestTimeout('杭师大认证响应超时'),
-          );
+        final postData = <String, String>{
+          'username': username,
+          'password': encryptedPassword,
+          'captcha': captchaCode ?? '',
+          '_eventId': 'submit',
+          'cllt': 'userNameLogin',
+          'dllt': 'generalLogin',
+          'execution': activeExecution,
+          'lt': currentLt,
+        };
 
-      // 6. 判断认证结果
-      final redirectLocation =
-          postResp.headers.value(HttpHeaders.locationHeader);
-      final isRedirectStatus = isHttpRedirectStatus(postResp.statusCode);
-      final now = DateTime.now();
+        final encodedBody = utf8.encode(_encodeFormData(postData));
+        postReq.contentLength = encodedBody.length;
+        postReq.add(encodedBody);
 
-      Cookie? validCastgc;
-      for (final cookie in postResp.cookies) {
-        if (cookie.name == 'CASTGC' && isActiveCookie(cookie, now: now)) {
-          validCastgc = Cookie(cookie.name, cookie.value);
+        final postResp = await postReq.close().timeout(
+              const Duration(seconds: 8),
+              onTimeout: () => throw requestTimeout('杭师大认证响应超时'),
+            );
+
+        // 5. 判断认证结果
+        final redirectLocation =
+            postResp.headers.value(HttpHeaders.locationHeader);
+        final isRedirectStatus = isHttpRedirectStatus(postResp.statusCode);
+        final now = DateTime.now();
+
+        Cookie? validCastgc;
+        for (final cookie in postResp.cookies) {
+          if (cookie.name == 'CASTGC' && isActiveCookie(cookie, now: now)) {
+            validCastgc = Cookie(cookie.name, cookie.value);
+          }
         }
-      }
+        _mergeCookies(sessionCookies, postResp.cookies);
 
-      final hasTicketRedirect = isRedirectStatus &&
-          redirectLocation != null &&
-          (redirectLocation.contains('ticket=') ||
-              redirectLocation.contains('login_sso'));
+        final hasTicketRedirect = isRedirectStatus &&
+            redirectLocation != null &&
+            (redirectLocation.contains('ticket=') ||
+                redirectLocation.contains('jznewsixlogin') ||
+                redirectLocation.contains('login_sso'));
 
-      DiagnosticLogService.instance.record(
-        module: 'HznuAuth',
-        operation: 'submitLogin',
-        requestUri: currentUri,
-        statusCode: postResp.statusCode,
-        location: redirectLocation,
-        message: 'hasCastgc=${validCastgc != null}, '
-            'hasTicketRedirect=$hasTicketRedirect, '
-            'needCaptcha=${captchaState.isNeed}',
-      );
+        DiagnosticLogService.instance.record(
+          module: 'HznuAuth',
+          operation: 'submitLogin',
+          requestUri: currentUri,
+          statusCode: postResp.statusCode,
+          location: redirectLocation,
+          message: 'attempt=$attempt, '
+              'hasCastgc=${validCastgc != null}, '
+              'hasTicketRedirect=$hasTicketRedirect, '
+              'needCaptcha=${captchaState.isNeed || captchaCode != null}',
+        );
 
-      // A. 优先返回有效 CASTGC，同时暂存一次性 ticket 回调 URI 供首次教务登录直接消费
-      if (validCastgc != null) {
-        await postResp.drain<void>();
+        // A. 优先返回有效 CASTGC，同时暂存一次性 ticket 回调 URI 供首次教务登录直接消费
+        if (validCastgc != null) {
+          await postResp.drain<void>();
+          if (hasTicketRedirect && redirectLocation != null) {
+            final ticketUri = currentUri.resolve(redirectLocation);
+            if (_initialTicketUris.length >= 16) {
+              _initialTicketUris.clear();
+            }
+            _initialTicketUris['${validCastgc.name}:${validCastgc.value}'] =
+                ticketUri;
+          }
+          return validCastgc;
+        }
+
+        // B. 未下发 CASTGC 但 302 带有教务 ticket：安全存入一次性槽位，避免非法字符塞进 Cookie 值
         if (hasTicketRedirect && redirectLocation != null) {
+          await postResp.drain<void>();
           final ticketUri = currentUri.resolve(redirectLocation);
+          final marker = Cookie(
+            'hznu_ticket',
+            'pending_${DateTime.now().microsecondsSinceEpoch}',
+          );
           if (_initialTicketUris.length >= 16) {
             _initialTicketUris.clear();
           }
-          _initialTicketUris['${validCastgc.name}:${validCastgc.value}'] =
-              ticketUri;
+          _initialTicketUris['${marker.name}:${marker.value}'] = ticketUri;
+          return marker;
         }
-        return validCastgc;
-      }
 
-      // B. 未下发 CASTGC 但 302 带有教务 ticket：安全存入一次性槽位，避免非法字符塞进 Cookie 值
-      if (hasTicketRedirect && redirectLocation != null) {
-        await postResp.drain<void>();
-        final ticketUri = currentUri.resolve(redirectLocation);
-        final marker = Cookie(
-          'hznu_ticket',
-          'pending_${DateTime.now().microsecondsSinceEpoch}',
-        );
-        if (_initialTicketUris.length >= 16) {
-          _initialTicketUris.clear();
-        }
-        _initialTicketUris['${marker.name}:${marker.value}'] = ticketUri;
-        return marker;
-      }
-
-      // C. 若 302 跳转到非 ticket 页面（如强制修改弱密码、完善手机号/邮箱、二次验证）
-      if (isRedirectStatus && redirectLocation != null) {
-        await postResp.drain<void>();
-        final locLower = redirectLocation.toLowerCase();
-        if (locLower.contains('password') ||
-            locLower.contains('improve') ||
-            locLower.contains('perfect') ||
-            locLower.contains('secondauth') ||
-            locLower.contains('bind')) {
+        // C. 若 302 跳转到非 ticket 页面（如强制修改弱密码、完善手机号/邮箱、二次验证）
+        if (isRedirectStatus && redirectLocation != null) {
+          await postResp.drain<void>();
+          final locLower = redirectLocation.toLowerCase();
+          if (locLower.contains('password') ||
+              locLower.contains('improve') ||
+              locLower.contains('perfect') ||
+              locLower.contains('secondauth') ||
+              locLower.contains('bind')) {
+            throw LoginException(
+                '杭师大统一身份认证要求先完善安全信息或修改弱密码，请先在手机浏览器打开 authserver.hznu.edu.cn 登录后再试。');
+          }
           throw LoginException(
-              '杭师大统一身份认证要求先完善安全信息或修改弱密码，请先在手机浏览器打开 authserver.hznu.edu.cn 登录后再试。');
+              '杭师大统一认证发生了未预期跳转 (${sanitizedRequestUri(currentUri.resolve(redirectLocation))})，请先在手机浏览器登录 authserver.hznu.edu.cn 检查账号状态。');
         }
+
+        // D. 解析认证失败页面中的准确错误提示（遍历所有 showErrorTip，跳过空节点）
+        final failBody = await readResponseBody(postResp, context: '杭师大认证结果');
+        final actualError = extractErrorMessage(failBody);
+
+        // 若首次提交前 checkNeedCaptcha 返回 false，但提交后服务端临时要求图形动态码，则弹窗补填重提一次
+        final requiresPostCaptcha = attempt == 0 &&
+            captchaCode == null &&
+            actualError != null &&
+            (actualError.contains('动态码') || actualError.contains('验证码'));
+        if (requiresPostCaptcha) {
+          final nextExecution =
+              extractHiddenInputValue(failBody, 'execution') ?? activeExecution;
+          final nextSalt = extractPwdEncryptSalt(failBody) ?? currentSalt;
+          final nextLt = extractHiddenInputValue(failBody, 'lt') ?? currentLt;
+          if (nextExecution.isNotEmpty) {
+            activeExecution = nextExecution;
+            currentSalt = nextSalt;
+            currentLt = nextLt;
+            captchaCode = await promptCaptcha();
+            continue;
+          }
+        }
+
+        if (actualError != null && actualError.isNotEmpty) {
+          throw LoginException('杭师大统一认证失败：$actualError');
+        }
+
+        if (failBody.contains('密码错误') || failBody.contains('用户名或密码')) {
+          throw LoginException('杭师大统一认证失败：用户名或密码错误。');
+        }
+
         throw LoginException(
-            '杭师大统一认证发生了未预期跳转 (${sanitizedRequestUri(currentUri.resolve(redirectLocation))})，请先在手机浏览器登录 authserver.hznu.edu.cn 检查账号状态。');
+            '杭师大统一身份认证失败 (HTTP ${postResp.statusCode})：请核对学号或密码是否正确。');
       }
 
-      // D. 解析认证失败页面中的准确错误提示（遍历所有 showErrorTip，跳过空节点）
-      final failBody = await readResponseBody(postResp, context: '杭师大认证结果');
-      final actualError = extractErrorMessage(failBody);
-      if (actualError != null && actualError.isNotEmpty) {
-        throw LoginException('杭师大统一认证失败：$actualError');
-      }
-
-      if (failBody.contains('密码错误') || failBody.contains('用户名或密码')) {
-        throw LoginException('杭师大统一认证失败：用户名或密码错误。');
-      }
-
-      throw LoginException(
-          '杭师大统一身份认证失败 (HTTP ${postResp.statusCode})：请核对学号或密码是否正确。');
+      throw LoginException('杭师大统一身份认证失败，请稍后重试。');
     } on SocketException {
       throw LoginException('无法访问杭师大统一认证中心，请检查手机网络连接。');
     } on LoginException {

@@ -110,6 +110,16 @@ class MainActivity: FlutterActivity() {
                 }
             }
 
+        // 一键唤起杭师大深信服 aTrust 零信任客户端（未安装时返回 false，由 Dart 侧降级到浏览器）
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "celechron/atrust")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "isInstalled" -> result.success(findAtrustLaunchIntent() != null)
+                    "launch" -> result.success(launchAtrustApp())
+                    else -> result.notImplemented()
+                }
+            }
+
         // 闹钟模式：播放系统默认闹钟铃声（循环）
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "celechron/alarm")
             .setMethodCallHandler { call, result ->
@@ -155,6 +165,30 @@ class MainActivity: FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    private fun findAtrustLaunchIntent(): Intent? {
+        val packages = listOf("com.sangfor.atrust", "cn.com.sangfor.atrust")
+        for (pkg in packages) {
+            try {
+                val intent = packageManager.getLaunchIntentForPackage(pkg)
+                if (intent != null) return intent
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
+    private fun launchAtrustApp(): Boolean {
+        return try {
+            val intent = findAtrustLaunchIntent() ?: return false
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+            true
+        } catch (e: Exception) {
+            android.util.Log.e("CelechronAtrust", "launch aTrust failed", e)
+            false
+        }
     }
 
     private var alarmPlayer: MediaPlayer? = null

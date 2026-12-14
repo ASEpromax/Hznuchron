@@ -84,6 +84,17 @@ class SessionExpiredException extends LoginExpiredException {
   });
 }
 
+/// 校外网络访问教务系统被学校深信服 aTrust 零信任网关拦截。
+/// 这属于网络接入边界限制而非登录态失效，不应触发自动重登循环。
+class AtrustGatewayException extends ExceptionWithMessage {
+  AtrustGatewayException(
+    super.message, {
+    super.details,
+    super.originalError,
+    super.stackTrace,
+  });
+}
+
 class CalendarConfigUnavailableException extends ExceptionWithMessage {
   CalendarConfigUnavailableException({
     required String details,
@@ -195,6 +206,7 @@ Exception exceptionFrom(
   }
   if (error is LoginExpiredException) return error;
   if (error is AuthenticationExpiredException) return error;
+  if (error is AtrustGatewayException) return error;
 
   final type = error.runtimeType.toString();
   final originalMessage = redactSensitive(error.toString());
@@ -208,6 +220,8 @@ Exception exceptionFrom(
     userMessage = '$prefix请求状态异常';
   } else if (error is FormatException) {
     userMessage = '$prefix返回数据格式异常';
+  } else if (error is LoginException) {
+    userMessage = '$prefix${shortErrorText(error)}';
   } else if (error is ExceptionWithMessage) {
     userMessage = '$prefix${shortErrorText(error)}';
   } else {

@@ -5,6 +5,7 @@ import 'dart:io';
 
 import 'package:celechron/http/hznuServices/hznu_auth.dart';
 import 'package:celechron/http/hznuServices/hznu_jwxt.dart';
+import 'package:celechron/http/hznuServices/hznu_network_probe.dart';
 import 'package:celechron/http/ugrs_spider.dart';
 import 'package:celechron/http/zjuServices/exceptions.dart';
 import 'package:celechron/model/exams_dto.dart';
@@ -95,6 +96,27 @@ void main() {
       expect(HznuAuth.isActiveCookie(expired), isFalse);
       expect(HznuAuth.isActiveCookie(valid), isTrue);
     });
+
+    test('默认 CAS service 指向杭师大内网 HTTP 80 端口与 jznewsixlogin 真实回调', () {
+      expect(HznuAuth.jwxtBaseUrl, 'http://jwxt.hznu.edu.cn');
+      expect(HznuAuth.jwxtSsoPath, '/sso/jznewsixlogin');
+      expect(
+        HznuAuth.casServiceLoginUri.queryParameters['service'],
+        'http://jwxt.hznu.edu.cn/sso/jznewsixlogin',
+      );
+    });
+
+    test('LoginException 经 exceptionFrom 包装后短文案保留原始错误原因', () {
+      final wrapped = exceptionFrom(
+        LoginException('杭师大统一认证失败：您提供的用户名或者密码有误'),
+        context: '无法登录统一身份认证',
+        requestUri: HznuAuth.casServiceLoginUri,
+      );
+      expect(
+        shortErrorText(wrapped),
+        '无法登录统一身份认证：杭师大统一认证失败：您提供的用户名或者密码有误',
+      );
+    });
   });
 
   group('HznuAuth HTTP handshake', () {
@@ -132,13 +154,14 @@ void main() {
             statusCode: HttpStatus.found,
             headers: {
               HttpHeaders.locationHeader:
-                  'https://jwxt.hznu.edu.cn/jwglxt/xtgl/login_sso.html;jsessionid=ABC?ticket=ST-999',
+                  'http://jwxt.hznu.edu.cn/sso/jznewsixlogin?ticket=ST-999',
             },
             cookies: [Cookie('CASTGC', 'TGT-real-session')],
           ),
         );
 
-      final cookie = await HznuAuth.getSsoCookie(client, username, 'secret123');
+      final cookie =
+          await HznuAuth.getSsoCookie(client, username, '  secret123 \n');
       expect(cookie, isNotNull);
       expect(cookie!.name, 'CASTGC');
       expect(cookie.value, 'TGT-real-session');
@@ -153,7 +176,8 @@ void main() {
 
       // 验证初始 ticket 可一次性取出消费，第二次取为空
       final ticketUri = HznuAuth.takeInitialTicketUrl(cookie);
-      expect(ticketUri.toString(), contains('ticket=ST-999'));
+      expect(ticketUri.toString(),
+          'http://jwxt.hznu.edu.cn/sso/jznewsixlogin?ticket=ST-999');
       expect(HznuAuth.takeInitialTicketUrl(cookie), isNull);
     });
 
@@ -197,13 +221,13 @@ void main() {
       expect(HznuJwxt.normalizeTermCode('12'), '12');
     });
 
-    test('检测到校外 aTrust 零信任网关时给出明确提示', () async {
+    test('检测到校外 aTrust 零信任网关时抛出 AtrustGatewayException（不误判为登录态失效）',
+        () async {
       final client = _ScriptedHttpClient()
         ..expectGet(
-          Uri.parse(
-              'https://jwxt.hznu.edu.cn/jwglxt/xtgl/login_sso.html?ticket=ST-1'),
+          Uri.parse('http://jwxt.hznu.edu.cn/sso/jznewsixlogin?ticket=ST-1'),
           _ScriptedResponse(
-            statusCode: HttpStatus.found,
+            statusCode: HttpStatus.temporaryRedirect,
             headers: {
               HttpHeaders.locationHeader:
                   'https://atrust.hznu.edu.cn:443/controller/v1/public/verify?t=abc',
@@ -214,15 +238,200 @@ void main() {
       final jwxt = HznuJwxt();
       final ticketCookie = Cookie(
         'hznu_ticket',
-        'https://jwxt.hznu.edu.cn/jwglxt/xtgl/login_sso.html?ticket=ST-1',
+        'http://jwxt.hznu.edu.cn/sso/jznewsixlogin?ticket=ST-1',
       );
       await expectLater(
         () => jwxt.login(client, ticketCookie),
-        throwsA(isA<ExceptionWithMessage>().having(
-          (e) => e.toString(),
-          'message',
-          contains('aTrust'),
+        throwsA(allOf(
+          isA<AtrustGatewayException>(),
+          isNot(isA<LoginExpiredException>()),
+          predicate<Object>((e) => e.toString().contains('aTrust')),
         )),
+      );
+      expect(jwxt.isBlockedByAtrust, isTrue);
+
+      // 已被 aTrust 拦截后直接短路，不再发出无效 HTTP 请求，也不报“登录态已失效”
+      final timetable = await jwxt.getTimetable(client, '2025-2026', '1|秋冬');
+      expect(timetable.item1, isA<AtrustGatewayException>());
+      expect(timetable.item1.toString(), isNot(contains('登录态已失效')));
+      expect(client.requests, hasLength(1));
+    });
+
+    test('/sso/jznewsixlogin 多跳重定向按 Path 隔离 /sso 与 /jwglxt 的 JSESSIONID',
+        () async {
+      final ssoSessionCookie = Cookie('JSESSIONID', 'sso-only-cookie')
+        ..path = '/sso';
+      final routeCookie = Cookie('route', 'jwxt-node-1')..path = '/';
+      final jwglxtSessionCookie = Cookie('JSESSIONID', 'jwglxt-real-session')
+        ..path = '/jwglxt';
+
+      final client = _ScriptedHttpClient()
+        ..expectGet(
+          Uri.parse('http://jwxt.hznu.edu.cn/sso/jznewsixlogin?ticket=ST-OK'),
+          _ScriptedResponse(
+            statusCode: HttpStatus.found,
+            cookies: [ssoSessionCookie, routeCookie],
+            headers: {
+              HttpHeaders.locationHeader:
+                  'http://jwxt.hznu.edu.cn/jwglxt/xtgl/index_initMenu.html?jsdm=xs',
+            },
+          ),
+        )
+        ..expectGet(
+          Uri.parse(
+              'http://jwxt.hznu.edu.cn/jwglxt/xtgl/index_initMenu.html?jsdm=xs'),
+          _ScriptedResponse(
+            statusCode: HttpStatus.ok,
+            cookies: [jwglxtSessionCookie],
+            body: '<html><title>教学管理信息服务平台</title><body>菜单加载成功</body></html>',
+          ),
+        )
+        ..expectPost(
+          Uri.parse(
+              'http://jwxt.hznu.edu.cn/jwglxt/kbcx/xskbcx_cxXsKb.html?gnmkdm=N2151'),
+          _ScriptedResponse(
+            statusCode: HttpStatus.ok,
+            headers: {HttpHeaders.contentTypeHeader: 'application/json'},
+            body: '{"kbList":[]}',
+          ),
+        );
+
+      final jwxt = HznuJwxt();
+      final ticketCookie = Cookie(
+        'hznu_ticket',
+        'http://jwxt.hznu.edu.cn/sso/jznewsixlogin?ticket=ST-OK',
+      );
+      expect(await jwxt.login(client, ticketCookie), isTrue);
+      expect(jwxt.isLoggedIn, isTrue);
+
+      final result = await jwxt.getTimetable(client, '2025-2026', '1|秋冬');
+      expect(result.item1, isNull);
+
+      final kbReq = client.requests.last;
+      final sentCookies = {for (final c in kbReq.cookies) c.name: c.value};
+      expect(sentCookies['JSESSIONID'], 'jwglxt-real-session');
+      expect(sentCookies['route'], 'jwxt-node-1');
+    });
+
+    test('落地页停留在未登录 login_slogin 时拒绝 JSESSIONID 假阳性', () async {
+      final unauthCookie = Cookie('JSESSIONID', 'unauth-session')
+        ..path = '/jwglxt';
+      final client = _ScriptedHttpClient()
+        ..expectGet(
+          Uri.parse('http://jwxt.hznu.edu.cn/sso/jznewsixlogin?ticket=ST-BAD'),
+          _ScriptedResponse(
+            statusCode: HttpStatus.found,
+            headers: {
+              HttpHeaders.locationHeader:
+                  'http://jwxt.hznu.edu.cn/jwglxt/xtgl/login_slogin.html',
+            },
+          ),
+        )
+        ..expectGet(
+          Uri.parse('http://jwxt.hznu.edu.cn/jwglxt/xtgl/login_slogin.html'),
+          _ScriptedResponse(
+            statusCode: HttpStatus.ok,
+            cookies: [unauthCookie],
+            body:
+                '<form><input id="yhm" name="yhm"><input id="mm" name="mm">采用统一身份认证登录</form>',
+          ),
+        );
+
+      final jwxt = HznuJwxt();
+      final ticketCookie = Cookie(
+        'hznu_ticket',
+        'http://jwxt.hznu.edu.cn/sso/jznewsixlogin?ticket=ST-BAD',
+      );
+      await expectLater(
+        () => jwxt.login(client, ticketCookie),
+        throwsA(isA<AuthenticationExpiredException>()),
+      );
+      expect(jwxt.isLoggedIn, isFalse);
+    });
+
+    test('从正方登录页提取真实 SSO service 与短页面前端跳转', () {
+      const loginHtml = '''
+        <a href="http://authserver.hznu.edu.cn/authserver/login?service=http://jwxt.hznu.edu.cn/sso/jznewsixlogin">
+          采用统一身份认证登录
+        </a>
+      ''';
+      expect(
+        HznuJwxt.extractSsoServiceFromLoginPage(loginHtml).toString(),
+        'http://jwxt.hznu.edu.cn/sso/jznewsixlogin',
+      );
+
+      const jsShim =
+          '<html><script>window.location.href="/jwglxt/xtgl/index_initMenu.html";</script></html>';
+      expect(
+        HznuJwxt.extractClientRedirect(jsShim),
+        '/jwglxt/xtgl/index_initMenu.html',
+      );
+    });
+
+    test('HznuNetworkProbe 精准区分校内直连与校外 aTrust 两跳重定向', () async {
+      final campusClient = _ScriptedHttpClient()
+        ..expectGet(
+          Uri.parse('http://jwxt.hznu.edu.cn/'),
+          _ScriptedResponse(
+            statusCode: HttpStatus.found,
+            headers: {
+              HttpHeaders.locationHeader:
+                  'http://jwxt.hznu.edu.cn/jwglxt/xtgl/login_slogin.html',
+            },
+          ),
+        );
+      final campusResult =
+          await HznuNetworkProbe.probeJwxt(httpClient: campusClient);
+      expect(campusResult.state, JwxtNetworkState.campusReady);
+      expect(campusResult.needsAction, isFalse);
+
+      final offCampusClient = _ScriptedHttpClient()
+        ..expectGet(
+          Uri.parse('http://jwxt.hznu.edu.cn/'),
+          _ScriptedResponse(
+            statusCode: HttpStatus.temporaryRedirect,
+            headers: {
+              HttpHeaders.locationHeader: 'https://jwxt.hznu.edu.cn:443/',
+            },
+          ),
+        )
+        ..expectGet(
+          Uri.parse('https://jwxt.hznu.edu.cn:443/'),
+          _ScriptedResponse(
+            statusCode: HttpStatus.temporaryRedirect,
+            headers: {
+              HttpHeaders.locationHeader:
+                  'https://atrust.hznu.edu.cn:443/controller/v1/public/verify?t=abc',
+            },
+          ),
+        );
+      final offCampusResult =
+          await HznuNetworkProbe.probeJwxt(httpClient: offCampusClient);
+      expect(offCampusResult.state, JwxtNetworkState.needsAtrust);
+      expect(offCampusResult.needsAction, isTrue);
+
+      final sangineClient = _ScriptedHttpClient()
+        ..expectGet(
+          Uri.parse('http://jwxt.hznu.edu.cn/'),
+          _ScriptedResponse(
+            statusCode: HttpStatus.temporaryRedirect,
+            headers: {
+              HttpHeaders.serverHeader: 'Sangine',
+              HttpHeaders.locationHeader: 'https://jwxt.hznu.edu.cn:443/',
+            },
+          ),
+        );
+      final sangineResult =
+          await HznuNetworkProbe.probeJwxt(httpClient: sangineClient);
+      expect(sangineResult.state, JwxtNetworkState.needsAtrust);
+
+      expect(
+        HznuNetworkProbe.hasAtrustMessage([null, '当前处于校外网络，受 aTrust 保护']),
+        isTrue,
+      );
+      expect(
+        HznuNetworkProbe.hasAtrustMessage([null, '作业查询出错：请求超时']),
+        isFalse,
       );
     });
 

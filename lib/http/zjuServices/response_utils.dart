@@ -47,14 +47,28 @@ bool isHttpRedirectStatus(int status) {
       status == HttpStatus.permanentRedirect;
 }
 
+const String atrustGatewayUserMessage =
+    '当前处于校外网络，杭师大教务系统受 aTrust 零信任网关保护。请连接杭师大校园网 Wi-Fi 或开启 aTrust 客户端后再刷新。';
+
+bool locationIndicatesAtrustGateway(String? location) {
+  if (location == null) return false;
+  return location.toLowerCase().contains('atrust.hznu.edu.cn');
+}
+
+bool bodyIndicatesAtrustGateway(String body) {
+  final normalized = body.toLowerCase();
+  return normalized.contains('atrust.hznu.edu.cn') ||
+      normalized.contains('<title>atrust');
+}
+
 bool locationIndicatesAuthenticationFailure(String? location) {
   if (location == null) return false;
   final normalized = location.toLowerCase();
   return normalized.contains('identity.zju.edu.cn') ||
       normalized.contains('authserver.hznu.edu.cn') ||
-      normalized.contains('atrust.hznu.edu.cn') ||
       normalized.contains('authserver/login') ||
       normalized.contains('cas/login') ||
+      normalized.contains('login_slogin') ||
       normalized.contains('auth/realms/zju');
 }
 
@@ -154,6 +168,13 @@ void validateResponse({
     message: '响应摘要：${responseSummary(body)}',
   );
 
+  if (locationIndicatesAtrustGateway(location) ||
+      bodyIndicatesAtrustGateway(body)) {
+    throw AtrustGatewayException(
+      atrustGatewayUserMessage,
+      details: debugDetails,
+    );
+  }
   if (status == HttpStatus.unauthorized ||
       status == HttpStatus.forbidden ||
       status == 901) {
@@ -254,6 +275,12 @@ Object? decodeJsonValue(String body, {required String context}) {
     throw ExceptionWithMessage('$context；无法解析 JSON：响应为空');
   }
   if (_looksLikeHtml(body)) {
+    if (bodyIndicatesAtrustGateway(body)) {
+      throw AtrustGatewayException(
+        atrustGatewayUserMessage,
+        details: '响应摘要：${responseSummary(body)}',
+      );
+    }
     if (bodyIndicatesAuthenticationFailure(body)) {
       throw LoginExpiredException(
         '$context；登录态已失效，返回了 HTML 登录页',
