@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:celechron/design/reauth_input.dart';
 import 'package:celechron/http/hznuServices/hznu_auth.dart';
 import 'package:celechron/http/hznuServices/hznu_jwxt.dart';
 import 'package:celechron/http/hznuServices/hznu_network_probe.dart';
@@ -266,6 +267,164 @@ void main() {
       );
       expect(HznuAuth.authCodeTypeNameFor('3'), 'reAuthDynamicCodeType');
       expect(HznuAuth.authCodeTypeNameFor('11'), 'reAuthEmailDynamicCodeType');
+    });
+
+    group('二次验证发码', () {
+      final view = Uri.parse(
+        'https://authserver.hznu.edu.cn/authserver/reAuthCheck/reAuthLoginView.do',
+      );
+      final send = view.resolve('../dynamicCode/getDynamicCodeByReauth.do');
+      const expired = '{"errCode":"206302","message":"请求超时重定向",'
+          '"success":false,"data":"https://authserver.hznu.edu.cn/authserver/login"}';
+
+      _ScriptedResponse page(String id, {String path = '/authserver/'}) =>
+          _ScriptedResponse(
+            statusCode: 200,
+            cookies: [
+              Cookie('JSESSIONID', id),
+              Cookie('CASTGC', '')
+                ..path = path
+                ..maxAge = 0,
+            ],
+            body:
+                r'var reAuthParams = {service:"http:\/\/jwxt.hznu.edu.cn\/sso\/jznewsixlogin",'
+                'reAuthType:"3",reAuthUserId:"$id"};',
+          );
+
+      late _ScriptedHttpClient client;
+      void startLogin({String path = '/authserver/'}) {
+        client = _ScriptedHttpClient()
+          ..expectGet(
+            HznuAuth.casServiceLoginUri,
+            _ScriptedResponse(
+              statusCode: 302,
+              headers: {HttpHeaders.locationHeader: view.toString()},
+              cookies: [Cookie('CASTGC', 'TGT-test')..path = '/authserver'],
+            ),
+          )
+          ..expectGet(view, page('first', path: path));
+      }
+
+      setUp(() => startLogin());
+
+      Future<ReAuthSendResult> sendCode({bool submit = false}) async {
+        late ReAuthSendResult result;
+        String? submitError;
+        HznuAuth.reAuthPromptOverride = ({
+          required initialType,
+          required methods,
+          required onSendCode,
+          required onSubmit,
+          required onSwitchMethod,
+          required showTrustOption,
+          description,
+        }) async {
+          result = await onSendCode(initialType);
+          if (submit && result.ok) {
+            submitError = await onSubmit(initialType, '123456', false);
+          }
+          return false;
+        };
+        await expectLater(
+          HznuAuth.getSsoCookie(client, 'test-user', 'test-password'),
+          throwsA(isA<LoginException>().having(
+            (e) => e.toString(),
+            '取消弹窗',
+            contains('已取消'),
+          )),
+        );
+        if (submit && result.ok) expect(submitError, contains('重新登录'));
+        return result;
+      }
+
+      test('同一路径的删除仍然生效', () async {
+        startLogin(path: '/authserver');
+        client.expectPost(
+            send,
+            _ScriptedResponse(
+                statusCode: 200,
+                body: '{"res":"code_time_fail","codeTime":10}'));
+        await sendCode();
+        expect(client.requests.last.cookies.map((c) => c.name),
+            isNot(contains('CASTGC')));
+      });
+
+      test('二次验证页清理另一条路径的 CASTGC 不影响发码，拒绝原因可见', () async {
+        client.expectPost(
+            send,
+            _ScriptedResponse(
+                statusCode: 200, body: '{"success":false,"message":"未绑定手机号"}'));
+        final result = await sendCode();
+        expect(result.ok, isFalse);
+        expect(result.message, '未绑定手机号');
+        expect(client.requests.last.cookies.map((c) => c.value),
+            contains('TGT-test'));
+      });
+
+      test('206302 后重载一次，使用新会话和新页面参数发码并提交', () async {
+        client
+          ..expectPost(send, _ScriptedResponse(statusCode: 200, body: expired))
+          ..expectGet(view, page('fresh'))
+          ..expectPost(send,
+              _ScriptedResponse(statusCode: 200, body: '{"res":"success"}'))
+          ..expectPost(view.resolve('reAuthSubmit.do'),
+              _ScriptedResponse(statusCode: 200, body: '{"errCode":206302}'));
+        final result = await sendCode(submit: true);
+        expect(result.ok, isTrue, reason: result.message);
+        final retry = client.requests.where((r) => r.uri == send).last;
+        expect(Uri.splitQueryString(utf8.decode(retry.body)), {
+          'userName': 'fresh',
+          'authCodeTypeName': 'reAuthDynamicCodeType',
+        });
+        expect({for (final c in retry.cookies) c.name: c.value},
+            {'CASTGC': 'TGT-test', 'JSESSIONID': 'fresh'});
+        expect(
+            Uri.splitQueryString(
+                utf8.decode(client.requests.last.body))['service'],
+            'http://jwxt.hznu.edu.cn/sso/jznewsixlogin');
+      });
+
+      test('重载后验证方式发生变化时不再发送短信', () async {
+        client
+          ..expectPost(send, _ScriptedResponse(statusCode: 200, body: expired))
+          ..expectGet(
+            view,
+            _ScriptedResponse(
+              statusCode: 200,
+              body: 'var reAuthParams = {reAuthType:"10"};',
+            ),
+          );
+        final result = await sendCode();
+        expect(result.ok, isFalse);
+        expect(result.message, contains('重新登录'));
+        expect(client.requests.where((r) => r.uri == send), hasLength(1));
+      });
+
+      test('连续会话失效停止重试，提示重新登录', () async {
+        client
+          ..expectPost(send, _ScriptedResponse(statusCode: 200, body: expired))
+          ..expectGet(view, page('fresh'))
+          ..expectPost(send, _ScriptedResponse(statusCode: 200, body: expired));
+        final result = await sendCode();
+        expect(result.ok, isFalse);
+        expect(result.message, contains('重新登录'));
+        expect(result.message, contains('206302'));
+        expect(client.requests.where((r) => r.uri == send), hasLength(2));
+      });
+
+      test('限流保留 message 和冷却时间，不重发', () async {
+        client.expectPost(
+            send,
+            _ScriptedResponse(
+                statusCode: 200,
+                body:
+                    '{"res":"code_time_fail","returnMessage":"","message":"请稍等","codeTime":"42"}'));
+        final result = await sendCode();
+        expect(result.ok, isFalse);
+        expect(result.message, '请稍等');
+        expect(result.cooldownSeconds, 42);
+        expect(client.requests.where((r) => r.uri == send), hasLength(1));
+      });
     });
 
     test('触发短信二次安全验证时完成发送/提交/信任设备/换票并持久化可信 Cookie', () async {

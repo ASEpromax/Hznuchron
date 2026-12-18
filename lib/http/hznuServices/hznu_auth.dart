@@ -210,8 +210,11 @@ class HznuAuth {
     final deletedInBatch = <String>{};
     for (final c in incoming) {
       if (isActiveCookie(c, now: now)) {
-        activeInBatch[c.name] = Cookie(c.name, c.value);
+        activeInBatch[c.name] = Cookie(c.name, c.value)..path = c.path;
       } else {
+        // 学校会单独清理 /authserver/ 下的旧票据，不能删除 /authserver 的新票据。
+        final path = jar[c.name]?.path;
+        if (path != null && c.path != null && path != c.path) continue;
         deletedInBatch.add(c.name);
       }
     }
@@ -393,7 +396,7 @@ class HznuAuth {
   }) {
     final rawService = _extractJsParam(html, 'service');
     final service = (rawService != null && rawService.isNotEmpty)
-        ? rawService
+        ? rawService.replaceAll(r'\/', '/')
         : (pageUri.queryParameters['service']?.trim().isNotEmpty == true
             ? pageUri.queryParameters['service']!.trim()
             : fallbackService);
@@ -825,6 +828,7 @@ class HznuAuth {
       ..set(HttpHeaders.userAgentHeader, desktopUserAgent)
       ..set(HttpHeaders.refererHeader, refererUri.toString())
       ..set('Origin', casBaseUrl)
+      ..set(HttpHeaders.acceptHeader, 'application/json, text/javascript, */*; q=0.01')
       ..set('X-Requested-With', 'XMLHttpRequest');
     req.cookies.addAll(sessionCookies.values);
 
@@ -856,7 +860,7 @@ class HznuAuth {
     // 1. 拉取 reAuthLoginView.do 页面，解析 reAuthParams 与可用验证方式
     final preservedCastgc = sessionCookies['CASTGC'] != null &&
             isActiveCookie(sessionCookies['CASTGC']!)
-        ? Cookie('CASTGC', sessionCookies['CASTGC']!.value)
+        ? sessionCookies['CASTGC']
         : null;
     final hadExtraCookies = sessionCookies.keys.any((k) => k != 'CASTGC');
 
@@ -888,8 +892,7 @@ class HznuAuth {
       if (castgcOnly) {
         sessionCookies.clear();
         if (preservedCastgc != null) {
-          sessionCookies['CASTGC'] =
-              Cookie(preservedCastgc.name, preservedCastgc.value);
+          sessionCookies['CASTGC'] = preservedCastgc;
         }
       }
       _mergeCookies(sessionCookies, resp.cookies);
@@ -1068,7 +1071,7 @@ class HznuAuth {
     }
 
     final viewHtml = viewResult.body;
-    final info = parseReAuthPage(
+    var info = parseReAuthPage(
       viewHtml,
       reAuthUri,
       fallbackUsername: username,
@@ -1098,6 +1101,8 @@ class HznuAuth {
             : '当前账号未绑定可用的二次安全验证方式，请先在手机浏览器打开 authserver.hznu.edu.cn 完成手机号/邮箱绑定。',
       );
     }
+
+    const expiredMessage = '二次验证会话已失效（206302），请取消后重新登录。';
 
     Future<({bool ok, String? errorMessage, Uri? directTicketUri})>
         submitReAuth({
@@ -1143,6 +1148,9 @@ class HznuAuth {
         if (decoded is Map) {
           code = decoded['code']?.toString() ?? '';
           msg = (decoded['msg'] ?? decoded['message'] ?? '').toString().trim();
+          if (decoded['errCode']?.toString() == '206302') {
+            return (ok: false, errorMessage: expiredMessage, directTicketUri: null);
+          }
           final failed = code == 'reAuth_failed' ||
               code == 'reAuth_unauthorized' ||
               code == '0' ||
@@ -1219,6 +1227,7 @@ class HznuAuth {
       try {
         final decoded = jsonDecode(res.body);
         if (decoded is Map) {
+          if (decoded['errCode']?.toString() == '206302') return expiredMessage;
           final codeStr = decoded['code']?.toString() ?? '';
           if (codeStr == '1') return null;
           final msg = (decoded['message'] ?? decoded['msg'] ?? '')
@@ -1234,7 +1243,10 @@ class HznuAuth {
           : '切换验证方式失败 (HTTP ${res.statusCode})';
     }
 
-    Future<ReAuthSendResult> sendDynamicCode(String activeType) async {
+    Future<ReAuthSendResult> sendDynamicCode(
+      String activeType, {
+      bool retried = false,
+    }) async {
       final codeTypeName = authCodeTypeNameFor(activeType);
       if (codeTypeName == null) {
         return const ReAuthSendResult(
@@ -1259,9 +1271,46 @@ class HznuAuth {
       try {
         final decoded = jsonDecode(res.body);
         if (decoded is Map) {
-          final resCode = decoded['res']?.toString() ?? '';
-          final baseMsg =
-              (decoded['returnMessage'] ?? decoded['msg'] ?? '').toString().trim();
+          final resCode = decoded['res']?.toString().trim() ?? '';
+          final expired = decoded['errCode']?.toString() == '206302';
+          DiagnosticLogService.instance.record(
+            module: 'HznuAuth',
+            operation: 'reAuthSend',
+            requestUri: sendUri,
+            statusCode: res.statusCode,
+            retried: retried,
+            message: 'expired=$expired, limited=${resCode == "code_time_fail"}, '
+                'hasResult=${resCode.isNotEmpty}',
+          );
+          // 学校 utils.js 对 206302 会重载页面。仅在请求明确被拦截时重试，
+          // 不重放网络超时、限流或已返回发送结果的请求。
+          if (expired && resCode.isEmpty) {
+            const failed = ReAuthSendResult(ok: false, message: expiredMessage);
+            if (retried || preservedCastgc == null ||
+                reAuthUri.origin != casBaseUrl) {
+              return failed;
+            }
+            final refreshed = await fetchReAuthView(castgcOnly: true);
+            if (refreshed.statusCode != HttpStatus.ok) return failed;
+            final next = parseReAuthPage(
+              refreshed.body,
+              reAuthUri,
+              fallbackUsername: username,
+              fallbackService: info.service,
+              fallbackSalt: fallbackSalt,
+            );
+            if (next.noneAuthType || next.reAuthType != activeType ||
+                next.service != info.service) {
+              return failed;
+            }
+            info = next;
+            return await sendDynamicCode(activeType, retried: true);
+          }
+          final baseMsg = ['returnMessage', 'msg', 'message', 'errMsg']
+              .map((key) => decoded[key])
+              .whereType<String>()
+              .map((text) => text.trim())
+              .firstWhere((text) => text.isNotEmpty, orElse: () => '');
           final mobile = decoded['mobile']?.toString().trim() ?? '';
           final codeTime =
               int.tryParse(decoded['codeTime']?.toString() ?? '') ?? 60;
@@ -1295,7 +1344,9 @@ class HznuAuth {
           }
           return ReAuthSendResult(
             ok: false,
-            message: baseMsg.isNotEmpty ? baseMsg : '发送验证码失败，请稍后重试',
+            message: baseMsg.isNotEmpty
+                ? baseMsg
+                : '认证中心未确认发送 (HTTP ${res.statusCode})，请取消后重新登录',
           );
         }
       } on FormatException {
@@ -1616,7 +1667,7 @@ class HznuAuth {
         Cookie? validCastgc;
         for (final cookie in postResp.cookies) {
           if (cookie.name == 'CASTGC' && isActiveCookie(cookie, now: now)) {
-            validCastgc = Cookie(cookie.name, cookie.value);
+            validCastgc = Cookie(cookie.name, cookie.value)..path = cookie.path;
           }
         }
         _mergeCookies(sessionCookies, postResp.cookies);
@@ -1653,7 +1704,7 @@ class HznuAuth {
         );
 
         // A0. 若服务端下发 CASTGC 的同时跳转至二次安全验证（reAuthLoginView.do），必须先完成二次验证再换票
-        if (isReAuthRedirect && redirectUri != null) {
+        if (isReAuthRedirect) {
           await postResp.drain<void>();
           return await _completeReAuth(
             httpClient: httpClient,
@@ -1670,14 +1721,14 @@ class HznuAuth {
         if (validCastgc != null) {
           await postResp.drain<void>();
           await _saveTrustCookies(username, sessionCookies);
-          if (hasTicketRedirect && redirectUri != null) {
+          if (hasTicketRedirect) {
             _stashInitialTicket(validCastgc, redirectUri);
           }
           return validCastgc;
         }
 
         // B. 未下发 CASTGC 但 302 带有教务 ticket：安全存入一次性槽位，避免非法字符塞进 Cookie 值
-        if (hasTicketRedirect && redirectUri != null) {
+        if (hasTicketRedirect) {
           await postResp.drain<void>();
           await _saveTrustCookies(username, sessionCookies);
           final marker = Cookie(
