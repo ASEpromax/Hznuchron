@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+      - fix/hznu-reauth-sms
     tags:
       - 'v*'
 
@@ -46,6 +47,14 @@ jobs:
       - name: 运行核心认证与解析单元测试
         run: flutter test test/hznu_auth_test.dart test/calendar_config_parser_test.dart test/login_criteria_test.dart
 
+      - name: 使用独立包名和图标标题，允许与正式版共存
+        if: github.ref == 'refs/heads/fix/hznu-reauth-sms'
+        run: |
+          sed -i 's/applicationId "cn.edu.hznu.chron"/applicationId "cn.edu.hznu.chron.smscheck"/' android/app/build.gradle
+          sed -i 's/android:label="师大时间"/android:label="师大时间·验证版"/' android/app/src/main/AndroidManifest.xml
+          grep -Fq 'applicationId "cn.edu.hznu.chron.smscheck"' android/app/build.gradle
+          grep -Fq 'android:label="师大时间·验证版"' android/app/src/main/AndroidManifest.xml
+
       - name: 构建 Release APK (arm64)
         run: |
           set -o pipefail
@@ -67,6 +76,24 @@ jobs:
         with:
           name: Hznuchron-arm64-release
           path: build/app/outputs/flutter-apk/*.apk
+
+      - name: 发布短信验证测试包
+        if: github.ref == 'refs/heads/fix/hznu-reauth-sms'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.4.10-sms.${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          name: '师大时间 · 短信验证测试版 #${{ github.run_number }}'
+          prerelease: true
+          make_latest: 'false'
+          fail_on_unmatched_files: true
+          files: build/app/outputs/flutter-apk/app-release.apk
+          body: |
+            适用于 Android arm64，可与正式版同时安装。测试版使用独立的数据目录。
+
+            打开「师大时间·验证版」，在设置中登录教务，点击一次「获取验证码」。
+            仅当学校明确返回会话超时且没有发码结果时，应用会重载验证页并尝试一次。
+            如仍失败，请仅反馈错误提示，勿公开学号、密码、验证码或登录凭据。
 
       - name: 自动同步发布到 GitHub Releases
         if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
